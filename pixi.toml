@@ -1,4 +1,4 @@
-[project]
+[workspace]
 name = "vcfscape"
 version = "0.1.0"
 description = "VCFscape - VCF inspector part of vivaxGEN Project"

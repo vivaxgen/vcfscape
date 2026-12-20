@@ -52,9 +52,9 @@ export const PixiGuideModal: React.FC<PixiGuideModalProps> = ({ isOpen, onClose,
       desc: "Builds production assets to dist/ and runs a local static preview server."
     },
     {
-      title: "Install Package via Pixi (PyPI from Git)",
-      cmd: `pixi add --pypi "git+https://github.com/<user>/vcfscape.git"`,
-      desc: "Installs directly into your Pixi project environment as a PyPI dependency from git."
+      title: "Install Package via Pixi (Git, Standalone, or External Workspace)",
+      cmd: `# Direct from Git (PEP 508 syntax):\npixi add --pypi "vcfscape @ git+https://github.com/<user>/vcfscape.git"\n\n# Standalone local clone (already editable in pixi.toml):\npixi install && pixi run tui\n\n# Editable install into an existing external Pixi workspace:\npixi add --manifest-path "$PIXI_WORKSPACE_MANIFEST" --pypi --editable "vcfscape @ file:///absolute/path/to/vcfscape"\n# Or add under [pypi-dependencies] in that workspace's pixi.toml:\n# vcfscape = { path = "/absolute/path/to/vcfscape", editable = true }\n# then run: pixi install --manifest-path "$PIXI_WORKSPACE_MANIFEST"`,
+      desc: "Uses PEP 508 package naming, preserves live editable development for the Textual TUI, and targets outer workspaces without colliding with the local pixi.toml."
     },
     {
       title: "Run Terminal TUI via uv or pip",

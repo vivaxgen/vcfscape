@@ -26,14 +26,24 @@ Built for malaria molecular surveillance, outbreak investigation, and population
 
 ## Installation
 
-### Method 1: Direct from GitHub with Pixi
-You can add this package directly to your Pixi environment using:
+### Method 1: With Pixi
+Add directly from GitHub using PEP 508 syntax:
 ```bash
-pixi add --pypi "git+https://github.com/<user>/vcfscape.git"
+pixi add --pypi "vcfscape @ git+https://github.com/<user>/vcfscape.git"
 ```
-Or inside a local clone:
+For standalone local development (the included `pixi.toml` already declares `vcfscape = { path = ".", editable = true }`, so edits to the Textual UI apply immediately):
 ```bash
-pixi add --pypi .
+pixi install
+pixi run tui
+```
+To install in editable mode into an **existing external Pixi workspace** (for example, while a `biotools` shell is active), pass `--manifest-path` explicitly so Pixi does not target the repo's local `pixi.toml`:
+```bash
+pixi add --manifest-path "$PIXI_WORKSPACE_MANIFEST" --pypi --editable "vcfscape @ file:///absolute/path/to/vcfscape"
+```
+Alternatively, add this entry under `[pypi-dependencies]` in that external workspace's `pixi.toml` and run `pixi install --manifest-path "$PIXI_WORKSPACE_MANIFEST"`:
+```toml
+[pypi-dependencies]
+vcfscape = { path = "/absolute/path/to/vcfscape", editable = true }
 ```
 
 ### Method 2: With uv
