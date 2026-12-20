@@ -342,6 +342,65 @@ class TestVcfscapeAsyncPilot(unittest.IsolatedAsyncioTestCase):
             if os.path.exists(gz_path):
                 os.remove(gz_path)
 
+    async def test_fixed_and_sample_horizontal_scrollbars_aligned_and_raw_scrolls(self):
+        """Both split panes reserve the bottom horizontal scrollbar row identically and raw mode scrolls horizontally."""
+        class _StubScrollEvent:
+            def __init__(self):
+                self.stopped = False
+                self.prevented = False
+
+            def stop(self):
+                self.stopped = True
+
+            def prevent_default(self):
+                self.prevented = True
+
+        app = VcfscapeApp(demo_mode=True)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            sv = app.table_widget
+            for mode in ("normal", "compact", "essential", "raw"):
+                sv.set_view_mode(mode)
+                await pilot.pause()
+                self.assertTrue(sv.fixed_table.show_horizontal_scrollbar)
+                self.assertTrue(sv.sample_table.show_horizontal_scrollbar)
+                self.assertEqual(
+                    sv.fixed_table.scrollable_content_region.height,
+                    sv.sample_table.scrollable_content_region.height,
+                    f"Pane content heights diverged in {mode} mode",
+                )
+                self.assertEqual(
+                    sv.fixed_table.virtual_size.height,
+                    sv.fixed_table.row_count + sv.fixed_table.header_height,
+                )
+
+            # In raw mode (84 content cols in 76-col pane), horizontal wheel scrolling pans INFO/FORMAT
+            self.assertEqual(sv.view_mode, "raw")
+            self.assertGreater(sv.fixed_table.get_effective_max_scroll_x(), 0)
+            ev_r = _StubScrollEvent()
+            sv.fixed_table.on_mouse_scroll_right(ev_r)
+            await pilot.pause()
+            self.assertTrue(ev_r.stopped and ev_r.prevented)
+            self.assertGreater(sv.fixed_table.scroll_x, 0)
+
+            ev_l = _StubScrollEvent()
+            sv.fixed_table.on_mouse_scroll_left(ev_l)
+            await pilot.pause()
+            self.assertTrue(ev_l.stopped and ev_l.prevented)
+            self.assertEqual(sv.fixed_table.scroll_x, 0)
+
+            # Switching away from raw resets any nonzero horizontal offset on FixedVariantTable
+            sv.fixed_table.on_mouse_scroll_right(_StubScrollEvent())
+            await pilot.pause()
+            self.assertGreater(sv.fixed_table.scroll_x, 0)
+            sv.set_view_mode("normal")
+            await pilot.pause()
+            self.assertEqual(sv.fixed_table.scroll_x, 0)
+
+            await pilot.press("q")
+            await pilot.pause()
+        self.assertFalse(app.is_running)
+
 
 class TestWidgetFilesPresence(unittest.TestCase):
     """Verifies that all widget files and assets exist and compile without syntax errors."""

@@ -346,6 +346,11 @@ class TestVariantBufferScrolling(unittest.TestCase):
         self.assertFalse(sv.should_hide_sample_vertical_scrollbar())
         self.assertTrue(sv.sample_table.show_vertical_scrollbar)
         self.assertTrue(sv.sample_table.show_horizontal_scrollbar)
+        self.assertTrue(sv.fixed_table.show_horizontal_scrollbar)
+        self.assertEqual(
+            sv.fixed_table.virtual_size.height,
+            sv.fixed_table.row_count + sv.fixed_table.header_height,
+        )
         self.assertFalse(sv.sample_table.has_class("no-vertical-scrollbar"))
 
         # Progress crossing 1000 hides vertical scrollbar while keeping horizontal scrollbar & scrolling
@@ -353,6 +358,7 @@ class TestVariantBufferScrolling(unittest.TestCase):
         self.assertTrue(sv.should_hide_sample_vertical_scrollbar())
         self.assertFalse(sv.sample_table.show_vertical_scrollbar)
         self.assertTrue(sv.sample_table.show_horizontal_scrollbar)
+        self.assertTrue(sv.fixed_table.show_horizontal_scrollbar)
         self.assertTrue(sv.sample_table.has_class("no-vertical-scrollbar"))
 
         # Keyboard & wheel vertical scrolling remain active

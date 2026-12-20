@@ -28,7 +28,7 @@ FixedVariantTable,
 #fixed_table {
     height: 100%;
     background: #0b0f17;
-    overflow-x: hidden;
+    overflow-x: scroll;
     overflow-y: auto;
     scrollbar-size-vertical: 0;
 }
@@ -47,7 +47,7 @@ SampleMatrixTable,
     width: 1fr;
     height: 100%;
     background: #0b0f17;
-    overflow-x: auto;
+    overflow-x: scroll;
     overflow-y: auto;
 }
 

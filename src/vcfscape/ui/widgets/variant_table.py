@@ -184,7 +184,7 @@ class _PassiveSplitTable(ScrollView):
 
     DEFAULT_CSS = """
     _PassiveSplitTable {
-        overflow-x: auto;
+        overflow-x: scroll;
         overflow-y: auto;
     }
     """
@@ -295,8 +295,7 @@ class _PassiveSplitTable(ScrollView):
 
     def sync_dimensions(self) -> None:
         hdr_h = self.header_height if self.show_header else 0
-        extra_pad = 1 if self._is_fixed_pane else 0
-        total_h = max(1, self.row_count + hdr_h + extra_pad)
+        total_h = max(1, self.row_count + hdr_h)
         total_w = max(1, self._total_width)
         self.virtual_size = Size(total_w, total_h)
         max_r = max(0, self.row_count - 1)
@@ -619,18 +618,30 @@ class _PassiveSplitTable(ScrollView):
 class FixedVariantTable(_PassiveSplitTable):
     """Left anchored passive ScrollView table displaying variant metadata columns."""
 
+    HORIZONTAL_SCROLL_STEP = 4
+
     DEFAULT_CSS = """
     FixedVariantTable {
-        overflow-x: hidden;
+        overflow-x: scroll;
         overflow-y: auto;
     }
     """
 
     def on_mouse_scroll_left(self, event: events.MouseScrollLeft) -> None:
+        cur_x = int(self.get_current_scroll_x())
+        max_x = self.get_effective_max_scroll_x()
+        target_x = max(0, min(max_x, cur_x - self.HORIZONTAL_SCROLL_STEP))
+        if target_x != cur_x:
+            self.scroll_to_safe(x=target_x)
         event.stop()
         event.prevent_default()
 
     def on_mouse_scroll_right(self, event: events.MouseScrollRight) -> None:
+        cur_x = int(self.get_current_scroll_x())
+        max_x = self.get_effective_max_scroll_x()
+        target_x = max(0, min(max_x, cur_x + self.HORIZONTAL_SCROLL_STEP))
+        if target_x != cur_x:
+            self.scroll_to_safe(x=target_x)
         event.stop()
         event.prevent_default()
 
@@ -640,7 +651,7 @@ class SampleMatrixTable(_PassiveSplitTable):
 
     DEFAULT_CSS = """
     SampleMatrixTable {
-        overflow-x: auto;
+        overflow-x: scroll;
         overflow-y: auto;
     }
     """
@@ -784,7 +795,7 @@ class VariantSplitView(Horizontal):
             is_fixed_pane=True,
         )
         self.fixed_table.show_vertical_scrollbar = False
-        self.fixed_table.show_horizontal_scrollbar = False
+        self.fixed_table.show_horizontal_scrollbar = True
         self.fixed_table.styles.width = self.FIXED_WIDTHS.get(self.view_mode, 56)
 
         self.divider = Static("│", id="table_divider")
@@ -1784,7 +1795,7 @@ class VariantSplitView(Horizontal):
             self._refresh_fixed_backend()
             if active_count:
                 self._move_table_cursor(self.fixed_table, row=safe_row, scroll=False)
-            self.fixed_table.scroll_to_safe(y=saved_y)
+            self.fixed_table.scroll_to_safe(x=0, y=saved_y)
         finally:
             self._is_internal_update = False
 
