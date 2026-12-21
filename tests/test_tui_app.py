@@ -355,7 +355,7 @@ class TestVcfscapeAsyncPilot(unittest.IsolatedAsyncioTestCase):
             def prevent_default(self):
                 self.prevented = True
 
-        app = VcfscapeApp(demo_mode=True)
+        app = VcfscapeApp(DEMO_VCF)
         async with app.run_test(size=(120, 36)) as pilot:
             await pilot.pause()
             sv = app.table_widget
