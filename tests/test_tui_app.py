@@ -401,6 +401,99 @@ class TestVcfscapeAsyncPilot(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
         self.assertFalse(app.is_running)
 
+    async def test_shift_alt_and_native_horizontal_wheel_scrolling(self):
+        """Shift/Alt/Meta and native horizontal wheel events pan left pane by 4 and sample pane by 10 cols."""
+        import tempfile
+
+        class _StubModScrollEvent:
+            def __init__(self, shift: bool = False, alt: bool = False, meta: bool = False):
+                self.shift = shift
+                self.alt = alt
+                self.meta = meta
+                self.stopped = False
+                self.prevented = False
+
+            def stop(self):
+                self.stopped = True
+
+            def prevent_default(self):
+                self.prevented = True
+
+        samples = [f"SMP_{i:03d}" for i in range(40)]
+        calls = "\t".join(["0/1:20"] * len(samples))
+        fd, vcf_path = tempfile.mkstemp(suffix=".vcf")
+        os.close(fd)
+        try:
+            with open(vcf_path, "w", encoding="utf-8") as f:
+                f.write("##fileformat=VCFv4.2\n")
+                f.write('##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n')
+                f.write('##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Depth">\n')
+                f.write("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t" + "\t".join(samples) + "\n")
+                for i in range(60):
+                    f.write(f"Pf3D7_07_v3\t{1000 + i * 10}\tvar_{i}\tA\tT\t99\tPASS\t.\tGT:DP\t{calls}\n")
+
+            app = VcfscapeApp(vcf_path)
+            async with app.run_test(size=(120, 36)) as pilot:
+                await pilot.pause()
+                sv = app.table_widget
+                self.assertEqual(sv.fixed_table.HORIZONTAL_SCROLL_STEP, 4)
+                self.assertEqual(sv.sample_table.HORIZONTAL_SCROLL_STEP, 10)
+                self.assertGreater(sv.sample_table.get_effective_max_scroll_x(), 20)
+
+                # Right pane: Shift, Alt, Meta, and native horizontal wheel pan by 10 cols without moving cursor or scroll_y
+                for mod_kw in ({"shift": True}, {"alt": True}, {"meta": True}):
+                    ev_r = _StubModScrollEvent(**mod_kw)
+                    sv.sample_table.on_mouse_scroll_down(ev_r)
+                    await pilot.pause()
+                    self.assertTrue(ev_r.stopped and ev_r.prevented)
+                    self.assertEqual(int(sv.sample_table.scroll_x), 10)
+                    self.assertEqual(sv.current_sample_idx, 0)
+                    self.assertEqual(sv._viewport_scroll_y, 0)
+
+                    ev_l = _StubModScrollEvent(**mod_kw)
+                    sv.sample_table.on_mouse_scroll_up(ev_l)
+                    await pilot.pause()
+                    self.assertTrue(ev_l.stopped and ev_l.prevented)
+                    self.assertEqual(int(sv.sample_table.scroll_x), 0)
+
+                # Native left/right wheel on SampleMatrixTable also pans by 10 cols
+                sv.sample_table.on_mouse_scroll_right(_StubModScrollEvent())
+                await pilot.pause()
+                self.assertEqual(int(sv.sample_table.scroll_x), 10)
+                sv.sample_table.on_mouse_scroll_left(_StubModScrollEvent())
+                await pilot.pause()
+                self.assertEqual(int(sv.sample_table.scroll_x), 0)
+
+                # Plain unmodified wheel down scrolls vertically without altering scroll_x
+                sv.sample_table.on_mouse_scroll_right(_StubModScrollEvent())
+                await pilot.pause()
+                saved_x = int(sv.sample_table.scroll_x)
+                self.assertEqual(saved_x, 10)
+                sv.sample_table.on_mouse_scroll_down(_StubModScrollEvent())
+                await pilot.pause()
+                self.assertGreater(sv._viewport_scroll_y, 0)
+                self.assertEqual(int(sv.sample_table.scroll_x), saved_x)
+
+                # Left pane in raw mode: Shift/Alt/Meta wheel pan by 4 cols without disturbing vertical scroll
+                sv.set_view_mode("raw")
+                await pilot.pause()
+                saved_y = sv._viewport_scroll_y
+                for mod_kw in ({"shift": True}, {"alt": True}, {"meta": True}):
+                    sv.fixed_table.on_mouse_scroll_down(_StubModScrollEvent(**mod_kw))
+                    await pilot.pause()
+                    self.assertEqual(int(sv.fixed_table.scroll_x), 4)
+                    self.assertEqual(sv._viewport_scroll_y, saved_y)
+                    sv.fixed_table.on_mouse_scroll_up(_StubModScrollEvent(**mod_kw))
+                    await pilot.pause()
+                    self.assertEqual(int(sv.fixed_table.scroll_x), 0)
+
+                await pilot.press("q")
+                await pilot.pause()
+            self.assertFalse(app.is_running)
+        finally:
+            if os.path.exists(vcf_path):
+                os.remove(vcf_path)
+
 
 class TestWidgetFilesPresence(unittest.TestCase):
     """Verifies that all widget files and assets exist and compile without syntax errors."""

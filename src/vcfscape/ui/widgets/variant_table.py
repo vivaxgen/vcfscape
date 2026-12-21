@@ -597,16 +597,47 @@ class _PassiveSplitTable(ScrollView):
         col_idx = max(0, min(self.column_count - 1, bisect_right(self._col_offsets, content_x) - 1)) if self._col_offsets else 0
         sv._handle_table_click(self, data_row, col_idx)
 
+    HORIZONTAL_SCROLL_STEP = 4
+
+    @staticmethod
+    def _is_horizontal_scroll_modifier(event: Any) -> bool:
+        return bool(
+            getattr(event, "shift", False)
+            or getattr(event, "alt", False)
+            or getattr(event, "meta", False)
+        )
+
+    def scroll_horizontal_by(self, delta: int) -> None:
+        cur_x = int(self.get_current_scroll_x())
+        max_x = self.get_effective_max_scroll_x()
+        target_x = max(0, min(max_x, cur_x + delta))
+        if target_x != cur_x:
+            self.scroll_to_safe(x=target_x)
+
+    def on_mouse_scroll_left(self, event: events.MouseScrollLeft) -> None:
+        self.scroll_horizontal_by(-self.HORIZONTAL_SCROLL_STEP)
+        event.stop()
+        event.prevent_default()
+
+    def on_mouse_scroll_right(self, event: events.MouseScrollRight) -> None:
+        self.scroll_horizontal_by(self.HORIZONTAL_SCROLL_STEP)
+        event.stop()
+        event.prevent_default()
+
     def on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
         event.stop()
         event.prevent_default()
-        if self.split_view is not None:
+        if self._is_horizontal_scroll_modifier(event):
+            self.scroll_horizontal_by(self.HORIZONTAL_SCROLL_STEP)
+        elif self.split_view is not None:
             self.split_view.handle_mouse_scroll(delta=3)
 
     def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
         event.stop()
         event.prevent_default()
-        if self.split_view is not None:
+        if self._is_horizontal_scroll_modifier(event):
+            self.scroll_horizontal_by(-self.HORIZONTAL_SCROLL_STEP)
+        elif self.split_view is not None:
             self.split_view.handle_mouse_scroll(delta=-3)
 
     def on_key(self, event: events.Key) -> None:
@@ -627,27 +658,11 @@ class FixedVariantTable(_PassiveSplitTable):
     }
     """
 
-    def on_mouse_scroll_left(self, event: events.MouseScrollLeft) -> None:
-        cur_x = int(self.get_current_scroll_x())
-        max_x = self.get_effective_max_scroll_x()
-        target_x = max(0, min(max_x, cur_x - self.HORIZONTAL_SCROLL_STEP))
-        if target_x != cur_x:
-            self.scroll_to_safe(x=target_x)
-        event.stop()
-        event.prevent_default()
-
-    def on_mouse_scroll_right(self, event: events.MouseScrollRight) -> None:
-        cur_x = int(self.get_current_scroll_x())
-        max_x = self.get_effective_max_scroll_x()
-        target_x = max(0, min(max_x, cur_x + self.HORIZONTAL_SCROLL_STEP))
-        if target_x != cur_x:
-            self.scroll_to_safe(x=target_x)
-        event.stop()
-        event.prevent_default()
-
 
 class SampleMatrixTable(_PassiveSplitTable):
     """Right horizontally scrollable passive ScrollView table displaying sample cells."""
+
+    HORIZONTAL_SCROLL_STEP = 10
 
     DEFAULT_CSS = """
     SampleMatrixTable {
