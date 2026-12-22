@@ -536,6 +536,87 @@ class TestVcfscapeAsyncPilot(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
         self.assertFalse(app.is_running)
 
+    async def test_shift_alt_horizontal_page_navigation(self):
+        """Shift/Alt + Left/Right jump SampleMatrixTable by one visible viewport width with clamping and no stats recompute."""
+        import tempfile
+
+        samples = [f"SMP_{i:03d}" for i in range(40)]
+        calls = "\t".join(["0/1:20"] * len(samples))
+        fd, vcf_path = tempfile.mkstemp(suffix=".vcf")
+        os.close(fd)
+        try:
+            with open(vcf_path, "w", encoding="utf-8") as f:
+                f.write("##fileformat=VCFv4.2\n")
+                f.write('##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n')
+                f.write('##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Depth">\n')
+                f.write("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t" + "\t".join(samples) + "\n")
+                for i in range(30):
+                    f.write(f"Pf3D7_07_v3\t{1000 + i * 10}\tvar_{i}\tA\tT\t99\tPASS\t.\tGT:DP\t{calls}\n")
+
+            app = VcfscapeApp(vcf_path)
+            async with app.run_test(size=(120, 36)) as pilot:
+                await pilot.pause()
+                await pilot.press("s")
+                await pilot.pause(0.1)
+
+                stat_calls = []
+                orig_update_stats = app.stats_pane.update_stats
+
+                def _count_stats(rec):
+                    stat_calls.append(rec)
+                    return orig_update_stats(rec)
+
+                app.stats_pane.update_stats = _count_stats
+                sv = app.table_widget
+                max_x = sv.sample_table.get_effective_max_scroll_x()
+                self.assertGreater(max_x, 20)
+
+                # Shift+Right jumps forward by more than 1 sample column and advances scroll_x
+                await pilot.press("shift+right")
+                await pilot.pause()
+                col_after_shift = sv.current_sample_idx
+                x_after_shift = int(sv.sample_table.scroll_x)
+                self.assertGreater(col_after_shift, 1)
+                self.assertGreater(x_after_shift, 0)
+                self.assertEqual(sv.sample_table.cursor_coordinate.column, col_after_shift)
+                self.assertEqual(sv._viewport_scroll_y, 0)
+
+                # Alt+Right jumps another full page forward
+                await pilot.press("alt+right")
+                await pilot.pause()
+                self.assertGreater(sv.current_sample_idx, col_after_shift + 1)
+                self.assertGreater(int(sv.sample_table.scroll_x), x_after_shift)
+
+                # Repeated Shift+Right clamps cleanly at final sample and max_scroll_x
+                for _ in range(25):
+                    sv.handle_navigation_key("shift+right")
+                await pilot.pause()
+                self.assertEqual(sv.current_sample_idx, 39)
+                self.assertEqual(int(sv.sample_table.scroll_x), max_x)
+
+                # Alt+Left and Shift+Left jump back toward 0 and clamp cleanly at start
+                await pilot.press("alt+left")
+                await pilot.pause()
+                self.assertLess(sv.current_sample_idx, 38)
+                self.assertLess(int(sv.sample_table.scroll_x), max_x)
+
+                for _ in range(25):
+                    sv.handle_navigation_key("shift+left")
+                await pilot.pause()
+                self.assertEqual(sv.current_sample_idx, 0)
+                self.assertEqual(int(sv.sample_table.scroll_x), 0)
+
+                # None of the horizontal page jumps should recompute Cohort Stats
+                await pilot.pause(0.12)
+                self.assertEqual(len(stat_calls), 0)
+
+                await pilot.press("q")
+                await pilot.pause()
+            self.assertFalse(app.is_running)
+        finally:
+            if os.path.exists(vcf_path):
+                os.remove(vcf_path)
+
 
 class TestWidgetFilesPresence(unittest.TestCase):
     """Verifies that all widget files and assets exist and compile without syntax errors."""

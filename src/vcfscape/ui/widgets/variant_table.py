@@ -1557,6 +1557,12 @@ class VariantSplitView(Horizontal):
         if key == "right":
             self.advance_sample(forward=True)
             return True
+        if key in ("shift+left", "alt+left"):
+            self.navigate_sample_page(forward=False)
+            return True
+        if key in ("shift+right", "alt+right"):
+            self.navigate_sample_page(forward=True)
+            return True
         if key == "home":
             self.scroll_samples_home()
             return True
@@ -1703,6 +1709,52 @@ class VariantSplitView(Horizontal):
         if target != self.current_sample_idx:
             self.set_active_sample(target)
 
+    def navigate_sample_page(self, forward: bool) -> None:
+        """Jump SampleMatrixTable horizontally by one visible viewport width with 1-column overlap."""
+        if not self.samples:
+            return
+        n_samples = len(self.samples)
+        st = self.sample_table
+        cur_col = max(0, min(n_samples - 1, self.current_sample_idx))
+        cur_x = int(st.get_current_scroll_x())
+        vp_w = max(1, st._viewport_width())
+        max_x = st.get_effective_max_scroll_x()
+        offsets = getattr(st, "_col_offsets", ())
+        widths = getattr(st, "_col_widths", ())
+
+        if offsets and widths and len(offsets) == len(widths):
+            end_x = cur_x + vp_w
+            vis_count = 0
+            for ox, ow in zip(offsets, widths):
+                if ox + ow > cur_x and ox < end_x:
+                    vis_count += 1
+                elif ox >= end_x:
+                    break
+            step = max(1, vis_count - 1)
+        else:
+            step = max(1, vp_w // 10)
+
+        if forward:
+            target_col = min(n_samples - 1, cur_col + step)
+            if target_col == n_samples - 1:
+                target_x = max_x
+            elif offsets and target_col < len(offsets):
+                target_x = max(0, min(max_x, int(offsets[target_col])))
+            else:
+                target_x = max(0, min(max_x, cur_x + vp_w))
+        else:
+            target_col = max(0, cur_col - step)
+            if target_col == 0:
+                target_x = 0
+            elif offsets and target_col < len(offsets):
+                target_x = max(0, min(max_x, int(offsets[target_col])))
+            else:
+                target_x = max(0, min(max_x, cur_x - vp_w))
+
+        if target_col == self.current_sample_idx and cur_x == target_x:
+            return
+        self.set_active_sample(target_col, horizontal_align="page", scroll_x=target_x)
+
     def scroll_samples_home(self) -> None:
         if self.samples:
             self.set_active_sample(0, horizontal_align="home")
@@ -1715,6 +1767,7 @@ class VariantSplitView(Horizontal):
         self,
         global_col: int,
         horizontal_align: Optional[str] = None,
+        scroll_x: Optional[float] = None,
     ) -> None:
         """Move sample cursor horizontally across SampleMatrixTable and scroll viewport deterministically."""
         if not self.samples:
@@ -1731,12 +1784,16 @@ class VariantSplitView(Horizontal):
                     row=local_row,
                     column=global_col,
                     scroll=(horizontal_align is None),
+                    refresh=(horizontal_align != "page"),
                 )
             if horizontal_align == "home":
                 self.sample_table.scroll_to_safe(x=0, y=0)
             elif horizontal_align == "end":
                 max_x = self.sample_table.get_effective_max_scroll_x()
                 self.sample_table.scroll_to_safe(x=max_x, y=0)
+            elif horizontal_align == "page" and scroll_x is not None:
+                self.sample_table.scroll_to_safe(x=scroll_x, y=0)
+                self.sample_table.refresh()
             else:
                 if getattr(self.sample_table, "scroll_y", 0) != 0:
                     self.sample_table.scroll_to_safe(y=0)
