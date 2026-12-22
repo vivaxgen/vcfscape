@@ -78,5 +78,63 @@ class TestVcfReader(unittest.TestCase):
             self.assertIsNotNone(v.drug_annotation)
 
 
+class TestSamplePayloadExtraction(unittest.TestCase):
+    """Tests flattened _sample_payload_from_cyvcf2 loop across genotype/FORMAT edge cases."""
+
+    def test_sample_payload_edge_cases(self):
+        from vcfscape.core.vcf_reader import _sample_payload_from_cyvcf2
+
+        class _FakeArray:
+            def __init__(self, data):
+                self._data = data
+
+            def reshape(self, _shape):
+                return self
+
+            def tolist(self):
+                return self._data
+
+        class _FakeVariant:
+            FORMAT = ["GT", "DP", "AD", "GQ"]
+            INFO = {"DP": 120}
+            genotypes = [
+                [0, 1, False],       # unphased diploid het
+                [1, 0, True],        # phased diploid het
+                [-1, -1, False],     # missing diploid
+                [1],                 # haploid alt
+                [0, 1, 2, True],     # phased triploid
+                [],                  # empty alleles
+            ]
+
+            def format(self, tag):
+                if tag == "DP":
+                    return _FakeArray([25, -1, 10, 42, 30, 0])
+                if tag == "GQ":
+                    return _FakeArray([99, 50, -1, 80, 70, 0])
+                if tag == "AD":
+                    return _FakeArray([[10, 15], [0, 0], [-1, -1], [0, 42], [10, 10, 10], []])
+                return None
+
+        samples = ["S1", "S2", "S3", "S4", "S5", "S6", "S7"]
+        payload = _sample_payload_from_cyvcf2(_FakeVariant(), samples)
+        sd = payload["sample_data"]
+        gt = payload["genotypes"]
+
+        self.assertEqual(sd["S1"], {"GT": "0/1", "DP": 25, "AD": "10,15", "GQ": 99})
+        self.assertEqual(gt["S1"], (0, 1))
+        self.assertEqual(sd["S2"], {"GT": "1|0", "DP": ".", "AD": "0,0", "GQ": 50})
+        self.assertEqual(gt["S2"], (1, 0))
+        self.assertEqual(sd["S3"], {"GT": "./.", "DP": 10, "AD": ".", "GQ": "."})
+        self.assertEqual(gt["S3"], (-1, -1))
+        self.assertEqual(sd["S4"], {"GT": "1", "DP": 42, "AD": "0,42", "GQ": 80})
+        self.assertEqual(gt["S4"], (1,))
+        self.assertEqual(sd["S5"], {"GT": "0|1|2", "DP": 30, "AD": "10,10,10", "GQ": 70})
+        self.assertEqual(gt["S5"], (0, 1, 2))
+        self.assertEqual(sd["S6"], {"GT": ".", "DP": 0, "AD": ".", "GQ": 0})
+        self.assertEqual(gt["S6"], (-1,))
+        self.assertEqual(sd["S7"], {"GT": "./.", "DP": ".", "AD": ".", "GQ": "."})
+        self.assertEqual(gt["S7"], (-1,))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -432,6 +432,7 @@ class _PassiveSplitTable(ScrollView):
         column: Optional[int] = None,
         animate: bool = False,
         scroll: bool = True,
+        refresh: bool = True,
     ) -> None:
         max_r = max(0, self.row_count - 1)
         max_c = max(0, self.column_count - 1)
@@ -443,10 +444,11 @@ class _PassiveSplitTable(ScrollView):
                 horizontal=(column is not None),
                 vertical=self._is_fixed_pane,
             )
-        try:
-            self.refresh()
-        except Exception:
-            pass
+        if refresh:
+            try:
+                self.refresh()
+            except Exception:
+                pass
 
     def _is_light_theme(self) -> bool:
         try:
@@ -457,11 +459,23 @@ class _PassiveSplitTable(ScrollView):
             pass
         return False
 
+    _STYLE_CACHE: Dict[Tuple[str, str, bool, bool], Style] = {}
+
+    @classmethod
+    def _cached_style(cls, fg: str, bg: str, bold: bool = False, dim: bool = False) -> Style:
+        key = (fg, bg, bold, dim)
+        st = cls._STYLE_CACHE.get(key)
+        if st is None:
+            st = Style(color=fg, bgcolor=bg, bold=bold, dim=dim)
+            cls._STYLE_CACHE[key] = st
+        return st
+
     def render_line(self, y: int) -> Strip:
         vp_w = self._viewport_width()
         if vp_w <= 0:
             return Strip.blank(0)
         is_light = self._is_light_theme()
+        is_fixed = self._is_fixed_pane
 
         if is_light:
             bg_hex = "#ffffff"
@@ -476,96 +490,247 @@ class _PassiveSplitTable(ScrollView):
             bg_hex = "#0b0f17"
             zebra_hex = "#111827"
             hdr_bg_hex = "#161e2e"
-            hdr_fg_hex = "#38bdf8" if self._is_fixed_pane else "#f8fafc"
+            hdr_fg_hex = "#38bdf8" if is_fixed else "#f8fafc"
             cursor_bg_hex = "#1d4ed8"
             cursor_fg_hex = "#f8fafc"
             default_fg_hex = "#e2e8f0"
             sep_fg_hex = "#1e293b"
 
-        bg_style = Style(bgcolor=bg_hex, color=default_fg_hex)
-        if not self._column_labels or not self._col_offsets:
+        get_style = self._cached_style
+        bg_style = get_style(default_fg_hex, bg_hex)
+        col_labels = self._column_labels
+        col_offsets = self._col_offsets
+        if not col_labels or not col_offsets:
             return Strip.blank(vp_w, bg_style)
 
+        col_widths = self._col_widths
+        num_cols = len(col_labels)
         scroll_x = max(0, int(getattr(self, "scroll_x", 0) or 0))
-        scroll_y = 0 if not self._is_fixed_pane else max(0, int(getattr(self, "scroll_y", 0) or 0))
+        scroll_y = 0 if not is_fixed else max(0, int(getattr(self, "scroll_y", 0) or 0))
 
-        first_col = max(0, bisect_right(self._col_offsets, scroll_x) - 1)
-        start_x = self._col_offsets[first_col]
+        first_col = max(0, bisect_right(col_offsets, scroll_x) - 1)
+        start_x = col_offsets[first_col]
         end_x = scroll_x + vp_w
 
-        if self.show_header and y == 0:
-            hdr_style = Style(bgcolor=hdr_bg_hex, color=hdr_fg_hex, bold=True)
-            hdr_sep_style = Style(bgcolor=hdr_bg_hex, color=sep_fg_hex)
+        show_hdr = bool(self.show_header)
+        hdr_h = self.header_height if show_hdr else 0
+        if show_hdr and y == 0:
+            hdr_style = get_style(hdr_fg_hex, hdr_bg_hex, True, False)
+            hdr_sep_style = get_style(sep_fg_hex, hdr_bg_hex)
             segments: List[Segment] = []
-            num_cols = len(self._column_labels)
+            seg_append = segments.append
+            sep_seg = Segment(" ", hdr_sep_style)
+            last_col = num_cols - 1
             for col_idx in range(first_col, num_cols):
-                col_x = self._col_offsets[col_idx]
-                if col_x >= end_x:
+                if col_offsets[col_idx] >= end_x:
                     break
-                col_w = self._col_widths[col_idx]
-                cell_txt, _ = _truncate_text_to_width(self._column_labels[col_idx], col_w)
-                segments.append(Segment(cell_txt, hdr_style))
-                if col_idx < num_cols - 1:
-                    segments.append(Segment(" ", hdr_sep_style))
+                col_w = col_widths[col_idx]
+                lbl = col_labels[col_idx]
+                if len(lbl) > col_w:
+                    lbl = (lbl[: col_w - 1] + "…") if col_w >= 2 else lbl[:col_w]
+                elif len(lbl) < col_w:
+                    lbl = lbl.ljust(col_w)
+                seg_append(Segment(lbl, hdr_style))
+                if col_idx < last_col:
+                    seg_append(sep_seg)
             strip = Strip(segments)
-            crop_start = max(0, scroll_x - start_x)
+            crop_start = scroll_x - start_x
+            if crop_start < 0:
+                crop_start = 0
             if crop_start >= strip.cell_length:
                 return Strip.blank(vp_w, hdr_style)
+            if crop_start == 0 and strip.cell_length == vp_w:
+                return strip
             return strip.crop(crop_start, crop_start + vp_w).adjust_cell_length(vp_w, hdr_style)
 
-        data_row = (y - (self.header_height if self.show_header else 0)) + scroll_y
+        data_row = (y - hdr_h) + scroll_y
         if data_row < 0 or data_row >= self.row_count:
             return Strip.blank(vp_w, bg_style)
 
-        is_zebra = self.zebra_stripes and (data_row % 2 == 1)
+        is_zebra = bool(self.zebra_stripes) and (data_row % 2 == 1)
         row_bg = zebra_hex if is_zebra else bg_hex
-        row_base_style = Style(bgcolor=row_bg, color=default_fg_hex)
-        sep_style = Style(bgcolor=row_bg, color=sep_fg_hex)
-        cursor_style = Style(bgcolor=cursor_bg_hex, color=cursor_fg_hex, bold=True)
+        row_base_style = get_style(default_fg_hex, row_bg)
+        sep_style = get_style(sep_fg_hex, row_bg)
+        cursor_style = get_style(cursor_fg_hex, cursor_bg_hex, True, False)
 
-        is_active_row = self.show_cursor and (data_row == self._cursor_coord.row)
-        row_highlight = is_active_row and self.cursor_type == "row"
+        cursor_coord = self._cursor_coord
+        is_active_row = bool(self.show_cursor) and (data_row == cursor_coord.row)
+        cursor_type = self.cursor_type
+        row_highlight = is_active_row and cursor_type == "row"
+        cell_cursor_mode = is_active_row and cursor_type == "cell"
+        cursor_col = cursor_coord.column
 
         segments = []
-        num_cols = len(self._column_labels)
-        backend = self.backend
-        for col_idx in range(first_col, num_cols):
-            col_x = self._col_offsets[col_idx]
-            if col_x >= end_x:
-                break
-            col_w = self._col_widths[col_idx]
-            if backend is not None and hasattr(backend, "get_cell_at"):
-                try:
-                    raw_val = backend.get_cell_at(data_row, col_idx)
-                except Exception:
-                    raw_val = self.null_rep
-            else:
-                raw_val = self.null_rep
+        seg_append = segments.append
+        sep_seg = Segment(" ", cursor_style if row_highlight else sep_style)
+        last_col = num_cols - 1
+        sv = self.split_view
 
-            cell_txt, cell_fg_style = _truncate_text_to_width(raw_val, col_w)
-            cell_highlight = row_highlight or (
-                is_active_row and self.cursor_type == "cell" and col_idx == self._cursor_coord.column
-            )
-            if cell_highlight:
-                st = cursor_style
-            elif cell_fg_style is not None:
-                st = Style(
-                    color=cell_fg_style.color,
-                    bgcolor=row_bg,
-                    bold=cell_fg_style.bold,
-                    dim=cell_fg_style.dim,
-                )
+        if sv is not None and not is_fixed:
+            # Fast path for SampleMatrixTable: row-level record/sample_data lookup, zero Text/Style.parse churn.
+            records = sv.records
+            rec = records[data_row] if 0 <= data_row < len(records) else None
+            samples_loaded = rec is not None and getattr(rec, "samples_loaded", True)
+            sdata = rec.sample_data if (rec is not None and samples_loaded) else None
+            tag = sv.format_tag
+            tag_key = tag if tag in ("GT", "DP", "AD", "GQ") else "GT"
+            vis_samples = sv.sample_buffer.visible_samples
+            n_vis_samples = len(vis_samples)
+            unloaded_st = get_style("bright_black", row_bg, False, True)
+            null_rep = self.null_rep
+
+            for col_idx in range(first_col, num_cols):
+                if col_offsets[col_idx] >= end_x:
+                    break
+                col_w = col_widths[col_idx]
+                if not samples_loaded:
+                    txt = null_rep
+                    st = cursor_style if (row_highlight or (cell_cursor_mode and col_idx == cursor_col)) else unloaded_st
+                elif n_vis_samples == 0:
+                    txt = "-"
+                    st = cursor_style if (row_highlight or (cell_cursor_mode and col_idx == cursor_col)) else row_base_style
+                else:
+                    if col_idx < n_vis_samples:
+                        sd = sdata.get(vis_samples[col_idx]) if sdata is not None else None
+                        raw_v = sd.get(tag_key, ".") if sd is not None else "."
+                        txt = "." if raw_v is None else (raw_v if type(raw_v) is str else str(raw_v))
+                    else:
+                        txt = "."
+                    if row_highlight or (cell_cursor_mode and col_idx == cursor_col):
+                        st = cursor_style
+                    elif tag_key == "GT":
+                        if txt == "0/0" or txt == "0|0" or txt == "0":
+                            st = get_style("white", row_bg, False, True)
+                        elif txt == "./." or txt == "." or txt == "...":
+                            st = unloaded_st
+                        elif "/" in txt:
+                            parts = txt.split("/")
+                            if len(parts) == 2:
+                                st = get_style("bright_magenta" if parts[0] != parts[1] else "bright_cyan", row_bg, True, False)
+                            else:
+                                st = get_style("bright_magenta" if len(set(parts)) > 1 else "bright_cyan", row_bg, True, False)
+                        else:
+                            st = get_style("bright_cyan", row_bg, True, False)
+                    elif tag_key == "DP":
+                        if txt == "...":
+                            st = unloaded_st
+                        else:
+                            try:
+                                dp = int(txt)
+                                st = get_style("red" if dp < 15 else ("yellow" if dp < 40 else "green"), row_bg)
+                            except ValueError:
+                                st = get_style(default_fg_hex, row_bg, False, True)
+                    elif tag_key == "AD":
+                        st = unloaded_st if txt == "..." else get_style("bright_yellow", row_bg)
+                    elif tag_key == "GQ":
+                        if txt == "...":
+                            st = unloaded_st
+                        else:
+                            try:
+                                st = get_style("green" if int(txt) >= 80 else "yellow", row_bg)
+                            except ValueError:
+                                st = get_style(default_fg_hex, row_bg, False, True)
+                    else:
+                        st = row_base_style
+
+                if len(txt) > col_w:
+                    txt = (txt[: col_w - 1] + "…") if col_w >= 2 else txt[:col_w]
+                elif len(txt) < col_w:
+                    txt = txt.ljust(col_w)
+                seg_append(Segment(txt, st))
+                if col_idx < last_col:
+                    seg_append(sep_seg)
+        elif sv is not None and is_fixed:
+            # Fast path for FixedVariantTable: direct buffer lookup, cached column names, zero Text/Style.parse churn.
+            buf_idx = sv._display_to_buffer_row(data_row)
+            fbuf = sv.fixed_buffer
+            valid_buf = 0 <= buf_idx < fbuf.row_count
+            global_idx = sv._display_to_global_row(data_row)
+            if global_idx is not None and sv._subset_records is None:
+                is_drug = fbuf.is_drug_row(global_idx)
             else:
-                st = row_base_style
-            segments.append(Segment(cell_txt, st))
-            if col_idx < num_cols - 1:
-                segments.append(Segment(" ", cursor_style if row_highlight else sep_style))
+                is_drug = fbuf.is_drug_row(data_row)
+            fcols = fbuf._columns
+            lazy_info = fbuf._lazy_info
+            lazy_format = fbuf._lazy_format
+            lazy_gene = fbuf._lazy_gene
+
+            for col_idx in range(first_col, num_cols):
+                if col_offsets[col_idx] >= end_x:
+                    break
+                col_w = col_widths[col_idx]
+                col_name = col_labels[col_idx]
+                if not valid_buf:
+                    txt = "."
+                elif col_name == "INFO":
+                    raw_v = lazy_info.get(buf_idx, fcols["INFO"][buf_idx])
+                    txt = "." if raw_v is None else str(raw_v)
+                elif col_name == "FORMAT":
+                    raw_v = lazy_format.get(buf_idx, fcols["FORMAT"][buf_idx])
+                    txt = "." if raw_v is None else str(raw_v)
+                elif col_name == "GENE":
+                    raw_v = lazy_gene.get(buf_idx, fcols["GENE"][buf_idx])
+                    txt = "." if raw_v is None else str(raw_v)
+                else:
+                    col_data = fcols.get(col_name)
+                    raw_v = col_data[buf_idx] if col_data is not None else "."
+                    txt = "." if raw_v is None else (raw_v if type(raw_v) is str else str(raw_v))
+
+                if row_highlight or (cell_cursor_mode and col_idx == cursor_col):
+                    st = cursor_style
+                elif col_name == "FILTER":
+                    st = get_style("green" if txt == "PASS" else "red", row_bg)
+                elif col_name == "GENE":
+                    st = get_style("yellow", row_bg, True, False) if is_drug else get_style("white", row_bg)
+                else:
+                    st = row_base_style
+
+                if len(txt) > col_w:
+                    txt = (txt[: col_w - 1] + "…") if col_w >= 2 else txt[:col_w]
+                elif len(txt) < col_w:
+                    txt = txt.ljust(col_w)
+                seg_append(Segment(txt, st))
+                if col_idx < last_col:
+                    seg_append(sep_seg)
+        else:
+            backend = self.backend
+            for col_idx in range(first_col, num_cols):
+                if col_offsets[col_idx] >= end_x:
+                    break
+                col_w = col_widths[col_idx]
+                if backend is not None and hasattr(backend, "get_cell_at"):
+                    try:
+                        raw_val = backend.get_cell_at(data_row, col_idx)
+                    except Exception:
+                        raw_val = self.null_rep
+                else:
+                    raw_val = self.null_rep
+
+                cell_txt, cell_fg_style = _truncate_text_to_width(raw_val, col_w)
+                if row_highlight or (cell_cursor_mode and col_idx == cursor_col):
+                    st = cursor_style
+                elif cell_fg_style is not None:
+                    st = Style(
+                        color=cell_fg_style.color,
+                        bgcolor=row_bg,
+                        bold=cell_fg_style.bold,
+                        dim=cell_fg_style.dim,
+                    )
+                else:
+                    st = row_base_style
+                seg_append(Segment(cell_txt, st))
+                if col_idx < last_col:
+                    seg_append(sep_seg)
 
         strip = Strip(segments)
-        crop_start = max(0, scroll_x - start_x)
+        crop_start = scroll_x - start_x
+        if crop_start < 0:
+            crop_start = 0
         fill_style = cursor_style if row_highlight else row_base_style
         if crop_start >= strip.cell_length:
             return Strip.blank(vp_w, fill_style)
+        if crop_start == 0 and strip.cell_length == vp_w:
+            return strip
         return strip.crop(crop_start, crop_start + vp_w).adjust_cell_length(vp_w, fill_style)
 
     def on_mouse_move(self, event: events.MouseMove) -> None:
@@ -763,6 +928,8 @@ class VariantSplitView(Horizontal):
         self._record_cache: Dict[int, VariantRecord] = {
             idx: rec for idx, rec in enumerate(records)
         }
+        self._meta_synced_rows: set[int] = set()
+        self._site_stream_synced_done = False
 
         if self.reader:
             if hasattr(self.reader, "get_total_variants_async") and self.reader.get_total_variants_async() is not None:
@@ -1053,8 +1220,9 @@ class VariantSplitView(Horizontal):
                 rec = self.reader.get_hydrated_record(global_idx)
                 if rec is not None:
                     self._record_cache[global_idx] = rec
-                    if getattr(rec, "samples_loaded", False):
+                    if getattr(rec, "samples_loaded", False) and global_idx not in self._meta_synced_rows:
                         self.fixed_buffer.update_row_metadata(global_idx, rec)
+                        self._meta_synced_rows.add(global_idx)
                     return rec
             if global_idx in self._record_cache:
                 return self._record_cache[global_idx]
@@ -1129,15 +1297,21 @@ class VariantSplitView(Horizontal):
                 except Exception:
                     pass
 
+        if not wait_for_stream and self._site_stream_synced_done:
+            return 0
         if not hasattr(self.reader, "get_site_slice"):
             return 0
 
         loaded = self.fixed_buffer.row_count
         new_sites = self.reader.get_site_slice(loaded)
         if not new_sites:
+            if getattr(self.reader, "_site_stream_done", False):
+                self._site_stream_synced_done = True
             return 0
 
         self.fixed_buffer.append_records(new_sites)
+        if getattr(self.reader, "_site_stream_done", False):
+            self._site_stream_synced_done = True
         self._observed_variant_count = max(self._observed_variant_count, self.fixed_buffer.row_count)
 
         if self._is_main_stream_view and self._active_global_indices is None:
@@ -1224,13 +1398,14 @@ class VariantSplitView(Horizontal):
         row: int,
         column: Optional[int] = None,
         scroll: bool = False,
+        refresh: bool = True,
     ) -> None:
         col = 0 if column is None else column
         try:
             if column is None:
-                table.move_cursor(row=row, animate=False, scroll=scroll)
+                table.move_cursor(row=row, animate=False, scroll=scroll, refresh=refresh)
             else:
-                table.move_cursor(row=row, column=col, animate=False, scroll=scroll)
+                table.move_cursor(row=row, column=col, animate=False, scroll=scroll, refresh=refresh)
         except TypeError:
             table.cursor_coordinate = Coordinate(row, col)
 
@@ -1251,6 +1426,14 @@ class VariantSplitView(Horizontal):
         clamped_top = max(0, min(max_top, int(viewport_top)))
         self._viewport_scroll_y = clamped_top
 
+        prev_records = self.records
+        prev_global = self._sample_window_global_indices
+        prev_by_global: Dict[int, VariantRecord] = {}
+        if prev_records and prev_global and len(prev_records) == len(prev_global):
+            for pg_idx, p_rec in zip(prev_global, prev_records):
+                if getattr(p_rec, "samples_loaded", True):
+                    prev_by_global[pg_idx] = p_rec
+
         slice_end = min(active_count, clamped_top + visible_rows)
         window_records: List[VariantRecord] = []
         window_global_indices: List[int] = []
@@ -1261,12 +1444,15 @@ class VariantSplitView(Horizontal):
             if g_idx is None:
                 continue
             window_global_indices.append(g_idx)
-            rec = self._get_record_for_global_idx(g_idx)
+            rec = prev_by_global.get(g_idx)
+            if rec is None:
+                rec = self._get_record_for_global_idx(g_idx)
             if rec is not None:
                 window_records.append(rec)
                 if not getattr(rec, "samples_loaded", True):
                     unhydrated_global_indices.append(g_idx)
 
+        prev_row_count = len(prev_records)
         self._sample_window_start = clamped_top
         self._sample_window_global_indices = window_global_indices
         self.records = window_records
@@ -1284,10 +1470,18 @@ class VariantSplitView(Horizontal):
                 self._refresh_sample_backend()
             else:
                 _clear_table_render_caches(self.sample_table)
-                self.sample_table.sync_dimensions()
+                if len(self.records) != prev_row_count:
+                    self.sample_table.sync_dimensions()
             if self.records:
-                self._move_table_cursor(self.sample_table, row=local_row, column=safe_col, scroll=False)
-            self.sample_table.scroll_to_safe(x=x_to_keep, y=0)
+                self._move_table_cursor(
+                    self.sample_table,
+                    row=local_row,
+                    column=safe_col,
+                    scroll=False,
+                    refresh=False,
+                )
+            if abs(self.sample_table.get_current_scroll_x() - x_to_keep) > 0.01 or getattr(self.sample_table, "scroll_y", 0) != 0:
+                self.sample_table.scroll_to_safe(x=x_to_keep, y=0)
             self.sample_table.refresh()
         finally:
             self._is_internal_update = False
@@ -1476,11 +1670,22 @@ class VariantSplitView(Horizontal):
 
         try:
             if sync_fixed and getattr(self.fixed_table, "row_count", 0) > target_row:
-                self._move_table_cursor(self.fixed_table, row=target_row, scroll=False)
-            if sync_sample and getattr(self.sample_table, "row_count", 0) > local_row:
+                fixed_scroll_y = int(getattr(self.fixed_table, "scroll_y", 0) or 0)
+                need_fixed_scroll = fixed_scroll_y != target_y
+                self._move_table_cursor(
+                    self.fixed_table,
+                    row=target_row,
+                    scroll=False,
+                    refresh=not need_fixed_scroll,
+                )
+                if need_fixed_scroll:
+                    self.fixed_table.scroll_to_safe(y=target_y)
+                    self.fixed_table.refresh()
+            elif getattr(self.fixed_table, "scroll_y", 0) != target_y:
+                self.fixed_table.scroll_to_safe(y=target_y)
+
+            if not needs_sample_window_refresh and sync_sample and getattr(self.sample_table, "row_count", 0) > local_row:
                 self._move_table_cursor(self.sample_table, row=local_row, column=safe_col, scroll=False)
-            self.fixed_table.scroll_to_safe(y=target_y)
-            self.sample_table.scroll_to_safe(x=saved_x, y=0)
         finally:
             self._is_internal_update = False
 
@@ -1757,6 +1962,8 @@ class VariantSplitView(Horizontal):
     def set_records(self, records: List[VariantRecord], is_main_stream: bool = False):
         self._is_main_stream_view = is_main_stream
         self._active_global_indices = None
+        self._meta_synced_rows.clear()
+        self._site_stream_synced_done = False
         self.current_row_idx = 0
         self._viewport_scroll_y = 0
 

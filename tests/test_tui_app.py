@@ -494,6 +494,45 @@ class TestVcfscapeAsyncPilot(unittest.IsolatedAsyncioTestCase):
             if os.path.exists(vcf_path):
                 os.remove(vcf_path)
 
+    async def test_cohort_stats_skips_horizontal_and_debounces_vertical(self):
+        """Expanded CohortStatsPane skips recomputation on horizontal moves and coalesces rapid vertical moves."""
+        import asyncio
+
+        app = VcfscapeApp(DEMO_VCF)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            await pilot.press("s")
+            await pilot.pause(0.1)
+            self.assertFalse(app.stats_pane.is_collapsed)
+
+            calls = []
+            orig_update_stats = app.stats_pane.update_stats
+
+            def _counting_update(rec):
+                calls.append(rec)
+                return orig_update_stats(rec)
+
+            app.stats_pane.update_stats = _counting_update
+
+            # Settle initial selection record
+            await pilot.pause(0.1)
+            calls.clear()
+
+            # Horizontal moves on the exact same variant row must NOT trigger update_stats
+            await pilot.press("right", "right", "left", "home")
+            await pilot.pause(0.1)
+            self.assertEqual(len(calls), 0)
+
+            # Rapid burst of vertical moves should coalesce to a single update_stats call after debounce
+            await pilot.press("down", "down", "down", "down")
+            await asyncio.sleep(0.12)
+            await pilot.pause()
+            self.assertEqual(len(calls), 1)
+
+            await pilot.press("q")
+            await pilot.pause()
+        self.assertFalse(app.is_running)
+
 
 class TestWidgetFilesPresence(unittest.TestCase):
     """Verifies that all widget files and assets exist and compile without syntax errors."""

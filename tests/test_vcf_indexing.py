@@ -328,6 +328,33 @@ class TestVcfIndexing(unittest.TestCase):
             if os.path.exists(gz_path):
                 os.remove(gz_path)
 
+    def test_fixed_arrow_buffer_lazy_pyarrow_materialization(self):
+        """FixedArrowBuffer.append_records keeps _table lazy (None) until get_arrow_table() is called."""
+        from vcfscape.core.arrow_buffer import FixedArrowBuffer, HAS_PYARROW
+        from vcfscape.core.vcf_reader import _MinimalSite
+
+        buf = FixedArrowBuffer()
+        self.assertIsNone(buf._table)
+        sites = [
+            _MinimalSite("Pf3D7_07_v3", 100 + i, f"id_{i}", "A", ("T",), 99.0, "PASS")
+            for i in range(5)
+        ]
+        buf.append_records(sites)
+        self.assertEqual(buf.row_count, 5)
+        self.assertIsNone(buf._table)
+        tbl = buf.get_arrow_table("normal")
+        if HAS_PYARROW:
+            self.assertIsNotNone(tbl)
+            self.assertEqual(tbl.num_rows, 5)
+            self.assertIsNotNone(buf._table)
+            # Appending again invalidates cached table lazily
+            buf.append_records([_MinimalSite("Pf3D7_07_v3", 200, "id_5", "G", ("C",), 80.0, "PASS")])
+            self.assertIsNone(buf._table)
+            tbl2 = buf.get_arrow_table("compact")
+            self.assertEqual(tbl2.num_rows, 6)
+        else:
+            self.assertIsNone(tbl)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -118,8 +118,6 @@ class FixedArrowBuffer:
         self._table = None
         if records:
             self.append_records(records)
-        else:
-            self._rebuild_empty_table()
 
     def append_records(self, records: Sequence[Any]) -> None:
         if not records:
@@ -128,19 +126,47 @@ class FixedArrowBuffer:
             return
 
         start_idx = self.row_count
-        batch_cols: Dict[str, List[Any]] = {name: [] for name in FIXED_ALL_COLUMNS}
+        b_chrom: List[Any] = []
+        b_pos: List[int] = []
+        b_id: List[Any] = []
+        b_ref: List[Any] = []
+        b_alt: List[str] = []
+        b_qual: List[str] = []
+        b_filter: List[Any] = []
+        b_info: List[str] = []
+        b_format: List[str] = []
+        b_gene: List[str] = []
         batch_qual: List[Optional[float]] = []
         batch_indel: List[bool] = []
         batch_multi: List[bool] = []
         batch_drug: List[bool] = []
 
         lookup = MalariaAnnotationDB.lookup
+        lazy_info = self._lazy_info
+        lazy_format = self._lazy_format
+        lazy_gene = self._lazy_gene
+
+        a_chrom = b_chrom.append
+        a_pos = b_pos.append
+        a_id = b_id.append
+        a_ref = b_ref.append
+        a_alt = b_alt.append
+        a_qual = b_qual.append
+        a_filter = b_filter.append
+        a_info = b_info.append
+        a_format = b_format.append
+        a_gene = b_gene.append
+        a_qval = batch_qual.append
+        a_indel = batch_indel.append
+        a_multi = batch_multi.append
+        a_drug = batch_drug.append
 
         for offset, r in enumerate(records):
             row_idx = start_idx + offset
             qual_val = r.qual
             qual_str = f"{qual_val:.0f}" if qual_val is not None else "."
-            alt_str = r.alt_str if hasattr(r, "alt_str") else ",".join(r.alt)
+            r_alt = r.alt
+            alt_str = ",".join(r_alt) if r_alt else "."
 
             if isinstance(r, VariantRecord):
                 gene = r.gene
@@ -148,11 +174,11 @@ class FixedArrowBuffer:
                 info_short = f"GENE={gene};MUT={r.mutation}" if r.info or is_drug else "."
                 fmt_short = ":".join(r.format_keys[:3]) if r.format_keys else "GT"
                 if r.info or r.samples_loaded:
-                    self._lazy_info[row_idx] = info_short
+                    lazy_info[row_idx] = info_short
                 if r.format_keys:
-                    self._lazy_format[row_idx] = fmt_short
+                    lazy_format[row_idx] = fmt_short
                 if gene != ".":
-                    self._lazy_gene[row_idx] = gene
+                    lazy_gene[row_idx] = gene
             else:
                 ann = lookup(r.chrom, r.pos, r.ref, alt_str)
                 is_drug = ann is not None
@@ -160,47 +186,40 @@ class FixedArrowBuffer:
                 info_short = "."
                 fmt_short = "GT"
 
-            batch_cols["CHROM"].append(r.chrom)
-            batch_cols["POS"].append(int(r.pos))
-            batch_cols["ID"].append(r.var_id or ".")
-            batch_cols["REF"].append(r.ref)
-            batch_cols["ALT"].append(alt_str)
-            batch_cols["QUAL"].append(qual_str)
-            batch_cols["FILTER"].append(r.filter)
-            batch_cols["INFO"].append(info_short)
-            batch_cols["FORMAT"].append(fmt_short)
-            batch_cols["GENE"].append(gene)
+            a_chrom(r.chrom)
+            a_pos(int(r.pos))
+            a_id(r.var_id or ".")
+            a_ref(r.ref)
+            a_alt(alt_str)
+            a_qual(qual_str)
+            a_filter(r.filter)
+            a_info(info_short)
+            a_format(fmt_short)
+            a_gene(gene)
 
-            batch_qual.append(qual_val)
-            batch_indel.append(bool(r.is_indel))
-            batch_multi.append(bool(r.is_multiallelic))
-            batch_drug.append(is_drug)
+            a_qval(qual_val)
+            a_indel(bool(r.is_indel))
+            a_multi(bool(r.is_multiallelic))
+            a_drug(is_drug)
 
-        for col_name, values in batch_cols.items():
-            self._columns[col_name].extend(values)
+        cols = self._columns
+        cols["CHROM"].extend(b_chrom)
+        cols["POS"].extend(b_pos)
+        cols["ID"].extend(b_id)
+        cols["REF"].extend(b_ref)
+        cols["ALT"].extend(b_alt)
+        cols["QUAL"].extend(b_qual)
+        cols["FILTER"].extend(b_filter)
+        cols["INFO"].extend(b_info)
+        cols["FORMAT"].extend(b_format)
+        cols["GENE"].extend(b_gene)
         self._qual_values.extend(batch_qual)
         self._is_indel.extend(batch_indel)
         self._is_multiallelic.extend(batch_multi)
         self._is_drug.extend(batch_drug)
 
-        if HAS_PYARROW:
-            batch_arrays = {
-                "CHROM": pa.array(batch_cols["CHROM"], type=pa.string()),
-                "POS": pa.array(batch_cols["POS"], type=pa.int64()),
-                "ID": pa.array(batch_cols["ID"], type=pa.string()),
-                "REF": pa.array(batch_cols["REF"], type=pa.string()),
-                "ALT": pa.array(batch_cols["ALT"], type=pa.string()),
-                "QUAL": pa.array(batch_cols["QUAL"], type=pa.string()),
-                "FILTER": pa.array(batch_cols["FILTER"], type=pa.string()),
-                "INFO": pa.array(batch_cols["INFO"], type=pa.string()),
-                "FORMAT": pa.array(batch_cols["FORMAT"], type=pa.string()),
-                "GENE": pa.array(batch_cols["GENE"], type=pa.string()),
-            }
-            chunk_table = pa.table(batch_arrays)
-            if self._table is None or self._table.num_rows == 0:
-                self._table = chunk_table
-            else:
-                self._table = pa.concat_tables([self._table, chunk_table])
+        # Invalidate cached PyArrow table lazily; materialize only inside get_arrow_table().
+        self._table = None
 
     def update_row_metadata(self, row_idx: int, rec: VariantRecord) -> bool:
         """Lazily update INFO/FORMAT/GENE metadata for a hydrated visible row."""
@@ -347,7 +366,24 @@ class FixedArrowBuffer:
         if not HAS_PYARROW:
             return None
         if self._table is None:
-            self._rebuild_empty_table()
+            if self.row_count == 0:
+                self._rebuild_empty_table()
+            else:
+                c = self._columns
+                self._table = pa.table(
+                    {
+                        "CHROM": pa.array(c["CHROM"], type=pa.string()),
+                        "POS": pa.array(c["POS"], type=pa.int64()),
+                        "ID": pa.array(c["ID"], type=pa.string()),
+                        "REF": pa.array(c["REF"], type=pa.string()),
+                        "ALT": pa.array(c["ALT"], type=pa.string()),
+                        "QUAL": pa.array(c["QUAL"], type=pa.string()),
+                        "FILTER": pa.array(c["FILTER"], type=pa.string()),
+                        "INFO": pa.array(c["INFO"], type=pa.string()),
+                        "FORMAT": pa.array(c["FORMAT"], type=pa.string()),
+                        "GENE": pa.array(c["GENE"], type=pa.string()),
+                    }
+                )
         cols = self.get_columns_for_mode(view_mode)
         projected = self._table.select(cols)
         if row_indices is not None:

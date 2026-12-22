@@ -305,10 +305,38 @@ def _sample_payload_from_cyvcf2(v: Any, samples: List[str]) -> Dict[str, Any]:
     for idx, s in enumerate(samples):
         if idx < gt_len:
             raw_gt = v_gt[idx]
-            alleles = raw_gt[:-1] if len(raw_gt) > 1 else raw_gt
-            gt_tuple = tuple(int(g) for g in alleles) if alleles else (-1,)
-            sep = "|" if (len(raw_gt) > 1 and raw_gt[-1] is True) else "/"
-            gt_str = sep.join(str(g) if g >= 0 else "." for g in gt_tuple)
+            gt_len_raw = len(raw_gt)
+            if gt_len_raw > 1:
+                alleles = raw_gt[:-1]
+                sep = "|" if raw_gt[-1] is True else "/"
+            else:
+                alleles = raw_gt
+                sep = "/"
+            if alleles:
+                a_len = len(alleles)
+                if a_len == 2:
+                    g0 = int(alleles[0])
+                    g1 = int(alleles[1])
+                    gt_tuple = (g0, g1)
+                    s0 = str(g0) if g0 >= 0 else "."
+                    s1 = str(g1) if g1 >= 0 else "."
+                    gt_str = f"{s0}{sep}{s1}"
+                elif a_len == 1:
+                    g0 = int(alleles[0])
+                    gt_tuple = (g0,)
+                    gt_str = str(g0) if g0 >= 0 else "."
+                else:
+                    gt_list = []
+                    gt_parts = []
+                    for g in alleles:
+                        gi = int(g)
+                        gt_list.append(gi)
+                        gt_parts.append(str(gi) if gi >= 0 else ".")
+                    gt_tuple = tuple(gt_list)
+                    gt_str = sep.join(gt_parts)
+            else:
+                gt_tuple = (-1,)
+                gt_str = "."
         else:
             gt_tuple = (-1,)
             gt_str = "./."
@@ -323,15 +351,23 @@ def _sample_payload_from_cyvcf2(v: Any, samples: List[str]) -> Dict[str, Any]:
         gq_display: Any = raw_gq if raw_gq >= 0 else "."
 
         if idx < ad_len:
-            ad_vals = [int(x) for x in ad_list_all[idx] if x >= 0]
+            ad_vals = []
+            ad_parts = []
+            for x in ad_list_all[idx]:
+                if x >= 0:
+                    xi = int(x)
+                    ad_vals.append(xi)
+                    ad_parts.append(str(xi))
+            ad_str = ",".join(ad_parts) if ad_parts else "."
         else:
             ad_vals = []
+            ad_str = "."
         ad_dict[s] = ad_vals
 
         sample_data[s] = {
             "GT": gt_str,
             "DP": dp_val if raw_dp >= 0 else ".",
-            "AD": ",".join(str(x) for x in ad_vals) if ad_vals else ".",
+            "AD": ad_str,
             "GQ": gq_display,
         }
 
@@ -837,8 +873,8 @@ class VcfReader:
             return self._records[offset:] if limit is None else self._records[offset: offset + limit]
         with self._site_lock:
             if limit is None:
-                return list(self._site_records[offset:])
-            return list(self._site_records[offset: offset + limit])
+                return self._site_records[offset:]
+            return self._site_records[offset: offset + limit]
 
     def _wait_for_site_index(self, target_count: int) -> None:
         while not self._site_stream_done and not self._stop_event.is_set() and not self._stop_workers:

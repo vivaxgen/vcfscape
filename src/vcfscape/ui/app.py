@@ -89,6 +89,10 @@ class VcfscapeApp(App):
         self._callbacks_hooked = False
         self._ui_loop: Optional[asyncio.AbstractEventLoop] = None
         self._ui_context: Optional[contextvars.Context] = None
+        self._stats_debounce_timer: Optional[Any] = None
+        self._pending_stats_record: Optional[Any] = None
+        self._last_stats_record: Optional[Any] = None
+        self._last_stats_loaded: Optional[bool] = None
 
         provisional_variants = self.reader.get_total_variants_async()
         self.header_bar = HeaderBar(
@@ -173,6 +177,13 @@ class VcfscapeApp(App):
 
     def _begin_shutdown(self) -> None:
         self._vcfscape_closing = True
+        if self._stats_debounce_timer is not None:
+            try:
+                self._stats_debounce_timer.stop()
+            except Exception:
+                pass
+            self._stats_debounce_timer = None
+        self._pending_stats_record = None
         if hasattr(self, "table_widget") and hasattr(self.table_widget, "stop_timers"):
             try:
                 self.table_widget.stop_timers()
@@ -285,6 +296,20 @@ class VcfscapeApp(App):
         self.table_widget.update_total_variants(total)
         self.footer_bar.set_log(f"VCF file indexing complete: {total:,} total variants.")
 
+    def _flush_pending_stats(self) -> None:
+        self._stats_debounce_timer = None
+        if self._vcfscape_closing or self.stats_pane.is_collapsed:
+            return
+        rec = self._pending_stats_record
+        if rec is None:
+            return
+        loaded = bool(getattr(rec, "samples_loaded", True))
+        if rec is self._last_stats_record and loaded == self._last_stats_loaded:
+            return
+        self.stats_pane.update_stats(rec)
+        self._last_stats_record = rec
+        self._last_stats_loaded = loaded
+
     def on_variant_split_view_variant_selected(self, message: VariantSplitView.VariantSelected):
         """Update sidebar and split-pane when user moves cursor."""
         if self._vcfscape_closing:
@@ -294,7 +319,19 @@ class VcfscapeApp(App):
 
         self.sidebar_panel.update_selection(rec, sample_id)
         if not self.stats_pane.is_collapsed:
-            self.stats_pane.update_stats(rec)
+            loaded = bool(getattr(rec, "samples_loaded", True))
+            if rec is not self._last_stats_record or loaded != self._last_stats_loaded:
+                self._pending_stats_record = rec
+                if self._stats_debounce_timer is not None:
+                    try:
+                        self._stats_debounce_timer.stop()
+                    except Exception:
+                        pass
+                    self._stats_debounce_timer = None
+                try:
+                    self._stats_debounce_timer = self.set_timer(0.04, self._flush_pending_stats)
+                except Exception:
+                    self._flush_pending_stats()
         else:
             self.stats_pane.current_record = rec
 
@@ -341,6 +378,9 @@ class VcfscapeApp(App):
 
     def action_toggle_split(self):
         expanded = self.stats_pane.toggle_pane()
+        if expanded and self.stats_pane.current_record is not None:
+            self._last_stats_record = self.stats_pane.current_record
+            self._last_stats_loaded = bool(getattr(self.stats_pane.current_record, "samples_loaded", True))
         state_str = "Expanded" if expanded else "Collapsed"
         self.footer_bar.set_log(f"Cohort Statistics split-pane {state_str} ({self.stats_pane.current_height} rows).")
 
