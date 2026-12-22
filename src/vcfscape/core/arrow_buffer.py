@@ -81,8 +81,6 @@ class FixedArrowBuffer:
         self._table: Optional[Any] = None
         if records:
             self.append_records(records)
-        else:
-            self._rebuild_empty_table()
 
     @property
     def row_count(self) -> int:

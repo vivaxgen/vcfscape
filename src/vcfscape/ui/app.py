@@ -329,7 +329,7 @@ class VcfscapeApp(App):
                         pass
                     self._stats_debounce_timer = None
                 try:
-                    self._stats_debounce_timer = self.set_timer(0.04, self._flush_pending_stats)
+                    self._stats_debounce_timer = self.set_timer(0.08, self._flush_pending_stats)
                 except Exception:
                     self._flush_pending_stats()
         else:

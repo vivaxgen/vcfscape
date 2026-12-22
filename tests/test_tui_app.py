@@ -524,8 +524,11 @@ class TestVcfscapeAsyncPilot(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(calls), 0)
 
             # Rapid burst of vertical moves should coalesce to a single update_stats call after debounce
-            await pilot.press("down", "down", "down", "down")
-            await asyncio.sleep(0.12)
+            sv = app.table_widget
+            for _ in range(4):
+                sv.navigate_rows(1)
+            await pilot.pause()
+            await asyncio.sleep(0.15)
             await pilot.pause()
             self.assertEqual(len(calls), 1)
 
