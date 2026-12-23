@@ -445,5 +445,147 @@ class TestFixedArrowBufferFiltering(unittest.TestCase):
         self.assertEqual(buf.get_cell_value(3, "FORMAT"), "GT:DP:AD")
 
 
+@unittest.skipUnless(TEXTUAL_AVAILABLE, "Textual / textual-fastdatatable / pyarrow not installed in this environment")
+class TestScrollPerformanceFixes(unittest.TestCase):
+    """Verify throttled near-end syncing, single fixed-pane repaint on scroll, and single-Strip clipping."""
+
+    def _make_records(self, count: int):
+        return [
+            VariantRecord(
+                chrom=f"Pf3D7_{(i % 14) + 1:02d}_v3",
+                pos=1000 + i * 50,
+                var_id=f"var_{i}",
+                ref="A",
+                alt=["T"],
+                qual=99.0,
+                filter_str="PASS",
+                info={"GENE": "Pfcrt", "MUT": "K76T"} if i % 5 == 0 else {},
+                format_keys=["GT", "DP"],
+                sample_data={"S0": {"GT": "0/1", "DP": "30"}, "S1": {"GT": "0/0", "DP": "45"}},
+                genotypes={"S0": (0, 1), "S1": (0, 0)},
+                depths={"S0": 30, "S1": 45},
+                ad={"S0": [15, 15], "S1": [45, 0]},
+            )
+            for i in range(count)
+        ]
+
+    def test_sync_fixed_buffer_throttle_and_near_end_gating(self):
+        from vcfscape.core.vcf_reader import _MinimalSite
+
+        sites = [
+            _MinimalSite("Pf3D7_01_v3", 1000 + i * 10, f"s_{i}", "A", ("T",), 50.0, "PASS")
+            for i in range(400)
+        ]
+
+        class CountingStreamReader:
+            def __init__(self, all_sites):
+                self._sites = all_sites
+                self.streamed_until = 200
+                self.total_variants_ready = False
+                self.samples = ["S0"]
+                self.slice_calls = 0
+
+            def get_site_slice(self, offset=0, limit=None):
+                self.slice_calls += 1
+                end = self.streamed_until if limit is None else min(self.streamed_until, offset + limit)
+                return self._sites[offset:end]
+
+            def get_total_variants_async(self):
+                return len(self._sites) if self.total_variants_ready else None
+
+        reader = CountingStreamReader(sites)
+        initial = [s.to_variant_record() for s in sites[:180]]
+        sv = VariantSplitView(initial, ["S0"], reader=reader)
+        # __init__ calls get_site_slice once and pulls up to 200
+        self.assertEqual(sv.fixed_buffer.row_count, 200)
+        reader.slice_calls = 0
+
+        # First explicit sync establishes cooldown timestamp
+        reader.streamed_until = 250
+        self.assertEqual(sv.sync_fixed_buffer_from_reader(), 50)
+        self.assertEqual(sv.fixed_buffer.row_count, 250)
+        self.assertEqual(reader.slice_calls, 1)
+
+        # Progress event inside cooldown updates observed count but does NOT call get_site_slice
+        reader.streamed_until = 320
+        sv.update_counting_progress(320)
+        self.assertEqual(sv._observed_variant_count, 320)
+        self.assertEqual(sv.fixed_buffer.row_count, 250)
+        self.assertEqual(reader.slice_calls, 1)
+
+        # Scrolling near top (far from buffer end) does NOT trigger reader sync
+        sv.set_active_row(5)
+        self.assertEqual(reader.slice_calls, 1)
+
+        # Urgent near-end jump (row 240 with 250 buffered) bypasses cooldown and pulls remaining sites
+        sv.set_active_row(240)
+        self.assertEqual(sv.fixed_buffer.row_count, 320)
+        self.assertGreater(reader.slice_calls, 1)
+
+        # update_total_variants always forces final flush immediately
+        reader.streamed_until = 400
+        reader.total_variants_ready = True
+        sv.update_total_variants(400)
+        self.assertEqual(sv.fixed_buffer.row_count, 400)
+
+    def test_set_active_row_skips_redundant_fixed_table_refresh(self):
+        recs = self._make_records(120)
+        sv = VariantSplitView(recs, ["S0", "S1"], reader=None)
+
+        refresh_calls = []
+        scroll_calls = []
+        orig_refresh = sv.fixed_table.refresh
+        orig_scroll = sv.fixed_table.scroll_to_safe
+
+        def _track_refresh(*args, **kwargs):
+            refresh_calls.append((args, kwargs))
+            return orig_refresh(*args, **kwargs)
+
+        def _track_scroll(x=None, y=None):
+            scroll_calls.append((x, y))
+            if y is not None:
+                sv.fixed_table.scroll_y = y
+            return orig_scroll(x=x, y=y)
+
+        sv.fixed_table.refresh = _track_refresh
+        sv.fixed_table.scroll_to_safe = _track_scroll
+
+        # Moving past viewport height triggers scroll_to_safe without redundant fixed_table.refresh()
+        sv.set_active_row(40)
+        self.assertEqual(len(scroll_calls), 1)
+        self.assertEqual(len(refresh_calls), 0)
+
+    def test_render_line_single_strip_horizontal_clipping(self):
+        from unittest import mock
+        from textual.strip import Strip
+
+        samples = [f"SMP_{i:03d}" for i in range(12)]
+        recs = self._make_records(40)
+        sv = VariantSplitView(recs, samples, reader=None)
+        sv.set_view_mode("raw")
+
+        # Fail if render_line falls back to Strip.crop() or Strip.adjust_cell_length()
+        with (
+            mock.patch.object(Strip, "crop", side_effect=AssertionError("crop() must not be called")),
+            mock.patch.object(
+                Strip,
+                "adjust_cell_length",
+                side_effect=AssertionError("adjust_cell_length() must not be called"),
+            ),
+        ):
+            for tbl in (sv.fixed_table, sv.sample_table):
+                vp_w = tbl._viewport_width()
+                col0_w = tbl._col_widths[0]
+                for sx in (0, 3, col0_w, col0_w + 1, tbl._total_width + 10):
+                    tbl.scroll_x = sx
+                    for y in (0, 1, 2):
+                        strip = tbl.render_line(y)
+                        self.assertEqual(
+                            strip.cell_length,
+                            vp_w,
+                            f"{tbl.id} scroll_x={sx} y={y} expected width {vp_w}, got {strip.cell_length}",
+                        )
+
+
 if __name__ == "__main__":
     unittest.main()

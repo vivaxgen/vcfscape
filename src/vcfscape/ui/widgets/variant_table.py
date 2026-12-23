@@ -10,6 +10,7 @@ Left/Right/Home/End keys and mouse wheel events to command both child tables in 
 from __future__ import annotations
 
 from bisect import bisect_right
+import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from textual import events
 from textual.coordinate import Coordinate
@@ -509,7 +510,7 @@ class _PassiveSplitTable(ScrollView):
         scroll_y = 0 if not is_fixed else max(0, int(getattr(self, "scroll_y", 0) or 0))
 
         first_col = max(0, bisect_right(col_offsets, scroll_x) - 1)
-        start_x = col_offsets[first_col]
+        left_skip = max(0, scroll_x - col_offsets[first_col])
         end_x = scroll_x + vp_w
 
         show_hdr = bool(self.show_header)
@@ -521,27 +522,42 @@ class _PassiveSplitTable(ScrollView):
             seg_append = segments.append
             sep_seg = Segment(" ", hdr_sep_style)
             last_col = num_cols - 1
+            rem_w = vp_w
             for col_idx in range(first_col, num_cols):
-                if col_offsets[col_idx] >= end_x:
+                if col_offsets[col_idx] >= end_x or rem_w <= 0:
                     break
                 col_w = col_widths[col_idx]
+                if left_skip >= col_w:
+                    left_skip -= col_w
+                    if col_idx < last_col:
+                        if left_skip > 0:
+                            left_skip -= 1
+                        else:
+                            seg_append(sep_seg)
+                            rem_w -= 1
+                    continue
                 lbl = col_labels[col_idx]
                 if len(lbl) > col_w:
                     lbl = (lbl[: col_w - 1] + "…") if col_w >= 2 else lbl[:col_w]
                 elif len(lbl) < col_w:
                     lbl = lbl.ljust(col_w)
+                if left_skip > 0:
+                    lbl = lbl[left_skip:]
+                    left_skip = 0
+                if len(lbl) > rem_w:
+                    lbl = lbl[:rem_w]
                 seg_append(Segment(lbl, hdr_style))
+                rem_w -= len(lbl)
+                if rem_w <= 0:
+                    break
                 if col_idx < last_col:
                     seg_append(sep_seg)
-            strip = Strip(segments)
-            crop_start = scroll_x - start_x
-            if crop_start < 0:
-                crop_start = 0
-            if crop_start >= strip.cell_length:
+                    rem_w -= 1
+            if rem_w == vp_w:
                 return Strip.blank(vp_w, hdr_style)
-            if crop_start == 0 and strip.cell_length == vp_w:
-                return strip
-            return strip.crop(crop_start, crop_start + vp_w).adjust_cell_length(vp_w, hdr_style)
+            if rem_w > 0:
+                seg_append(Segment(" " * rem_w, hdr_style))
+            return Strip(segments, cell_length=vp_w)
 
         data_row = (y - hdr_h) + scroll_y
         if data_row < 0 or data_row >= self.row_count:
@@ -564,6 +580,7 @@ class _PassiveSplitTable(ScrollView):
         seg_append = segments.append
         sep_seg = Segment(" ", cursor_style if row_highlight else sep_style)
         last_col = num_cols - 1
+        rem_w = vp_w
         sv = self.split_view
 
         if sv is not None and not is_fixed:
@@ -580,9 +597,18 @@ class _PassiveSplitTable(ScrollView):
             null_rep = self.null_rep
 
             for col_idx in range(first_col, num_cols):
-                if col_offsets[col_idx] >= end_x:
+                if col_offsets[col_idx] >= end_x or rem_w <= 0:
                     break
                 col_w = col_widths[col_idx]
+                if left_skip >= col_w:
+                    left_skip -= col_w
+                    if col_idx < last_col:
+                        if left_skip > 0:
+                            left_skip -= 1
+                        else:
+                            seg_append(sep_seg)
+                            rem_w -= 1
+                    continue
                 if not samples_loaded:
                     txt = null_rep
                     st = cursor_style if (row_highlight or (cell_cursor_mode and col_idx == cursor_col)) else unloaded_st
@@ -637,9 +663,18 @@ class _PassiveSplitTable(ScrollView):
                     txt = (txt[: col_w - 1] + "…") if col_w >= 2 else txt[:col_w]
                 elif len(txt) < col_w:
                     txt = txt.ljust(col_w)
+                if left_skip > 0:
+                    txt = txt[left_skip:]
+                    left_skip = 0
+                if len(txt) > rem_w:
+                    txt = txt[:rem_w]
                 seg_append(Segment(txt, st))
+                rem_w -= len(txt)
+                if rem_w <= 0:
+                    break
                 if col_idx < last_col:
                     seg_append(sep_seg)
+                    rem_w -= 1
         elif sv is not None and is_fixed:
             # Fast path for FixedVariantTable: direct buffer lookup, cached column names, zero Text/Style.parse churn.
             buf_idx = sv._display_to_buffer_row(data_row)
@@ -656,9 +691,18 @@ class _PassiveSplitTable(ScrollView):
             lazy_gene = fbuf._lazy_gene
 
             for col_idx in range(first_col, num_cols):
-                if col_offsets[col_idx] >= end_x:
+                if col_offsets[col_idx] >= end_x or rem_w <= 0:
                     break
                 col_w = col_widths[col_idx]
+                if left_skip >= col_w:
+                    left_skip -= col_w
+                    if col_idx < last_col:
+                        if left_skip > 0:
+                            left_skip -= 1
+                        else:
+                            seg_append(sep_seg)
+                            rem_w -= 1
+                    continue
                 col_name = col_labels[col_idx]
                 if not valid_buf:
                     txt = "."
@@ -689,15 +733,33 @@ class _PassiveSplitTable(ScrollView):
                     txt = (txt[: col_w - 1] + "…") if col_w >= 2 else txt[:col_w]
                 elif len(txt) < col_w:
                     txt = txt.ljust(col_w)
+                if left_skip > 0:
+                    txt = txt[left_skip:]
+                    left_skip = 0
+                if len(txt) > rem_w:
+                    txt = txt[:rem_w]
                 seg_append(Segment(txt, st))
+                rem_w -= len(txt)
+                if rem_w <= 0:
+                    break
                 if col_idx < last_col:
                     seg_append(sep_seg)
+                    rem_w -= 1
         else:
             backend = self.backend
             for col_idx in range(first_col, num_cols):
-                if col_offsets[col_idx] >= end_x:
+                if col_offsets[col_idx] >= end_x or rem_w <= 0:
                     break
                 col_w = col_widths[col_idx]
+                if left_skip >= col_w:
+                    left_skip -= col_w
+                    if col_idx < last_col:
+                        if left_skip > 0:
+                            left_skip -= 1
+                        else:
+                            seg_append(sep_seg)
+                            rem_w -= 1
+                    continue
                 if backend is not None and hasattr(backend, "get_cell_at"):
                     try:
                         raw_val = backend.get_cell_at(data_row, col_idx)
@@ -718,20 +780,25 @@ class _PassiveSplitTable(ScrollView):
                     )
                 else:
                     st = row_base_style
+                if left_skip > 0:
+                    cell_txt = cell_txt[left_skip:]
+                    left_skip = 0
+                if len(cell_txt) > rem_w:
+                    cell_txt = cell_txt[:rem_w]
                 seg_append(Segment(cell_txt, st))
+                rem_w -= len(cell_txt)
+                if rem_w <= 0:
+                    break
                 if col_idx < last_col:
                     seg_append(sep_seg)
+                    rem_w -= 1
 
-        strip = Strip(segments)
-        crop_start = scroll_x - start_x
-        if crop_start < 0:
-            crop_start = 0
         fill_style = cursor_style if row_highlight else row_base_style
-        if crop_start >= strip.cell_length:
+        if rem_w == vp_w:
             return Strip.blank(vp_w, fill_style)
-        if crop_start == 0 and strip.cell_length == vp_w:
-            return strip
-        return strip.crop(crop_start, crop_start + vp_w).adjust_cell_length(vp_w, fill_style)
+        if rem_w > 0:
+            seg_append(Segment(" " * rem_w, fill_style))
+        return Strip(segments, cell_length=vp_w)
 
     def on_mouse_move(self, event: events.MouseMove) -> None:
         event.stop()
@@ -930,6 +997,9 @@ class VariantSplitView(Horizontal):
         }
         self._meta_synced_rows: set[int] = set()
         self._site_stream_synced_done = False
+        self._last_site_sync_t: float = 0.0
+        self._site_sync_interval: float = 0.25
+        self._site_sync_margin: int = 50
 
         if self.reader:
             if hasattr(self.reader, "get_total_variants_async") and self.reader.get_total_variants_async() is not None:
@@ -1285,7 +1355,12 @@ class VariantSplitView(Horizontal):
         except Exception:
             pass
 
-    def sync_fixed_buffer_from_reader(self, wait_for_stream: bool = False) -> int:
+    def sync_fixed_buffer_from_reader(
+        self,
+        wait_for_stream: bool = False,
+        force: bool = False,
+        min_interval: Optional[float] = None,
+    ) -> int:
         """Pull newly streamed Handle 1 sites into FixedArrowBuffer without heavy UI rebuilds."""
         if not self.reader or self._subset_records is not None or self._is_fetching_more:
             return 0
@@ -1301,6 +1376,13 @@ class VariantSplitView(Horizontal):
             return 0
         if not hasattr(self.reader, "get_site_slice"):
             return 0
+
+        now = time.monotonic()
+        if not force and not wait_for_stream:
+            interval = self._site_sync_interval if min_interval is None else min_interval
+            if interval > 0 and self._last_site_sync_t > 0.0 and (now - self._last_site_sync_t) < interval:
+                return 0
+        self._last_site_sync_t = now
 
         loaded = self.fixed_buffer.row_count
         new_sites = self.reader.get_site_slice(loaded)
@@ -1327,10 +1409,17 @@ class VariantSplitView(Horizontal):
                     self._refresh_fixed_backend()
                 else:
                     self.fixed_table.sync_dimensions()
-                    self.fixed_table.refresh()
-                if active_count:
-                    self._move_table_cursor(self.fixed_table, row=safe_row, scroll=False)
-                self.fixed_table.scroll_to_safe(y=saved_y)
+                    fixed_scroll_y = int(getattr(self.fixed_table, "scroll_y", 0) or 0)
+                    need_fixed_scroll = fixed_scroll_y != saved_y
+                    if active_count:
+                        self._move_table_cursor(
+                            self.fixed_table,
+                            row=safe_row,
+                            scroll=False,
+                            refresh=not need_fixed_scroll,
+                        )
+                    if need_fixed_scroll:
+                        self.fixed_table.scroll_to_safe(y=saved_y)
             except Exception:
                 pass
             finally:
@@ -1353,7 +1442,7 @@ class VariantSplitView(Horizontal):
         self.total_records_count = count
         self._observed_variant_count = max(self._observed_variant_count, count)
         if self._is_main_stream_view:
-            self.sync_fixed_buffer_from_reader()
+            self.sync_fixed_buffer_from_reader(force=True)
         self._sync_sample_vertical_scrollbar()
 
     def on_mouse_move(self, event: events.MouseMove) -> None:
@@ -1589,7 +1678,10 @@ class VariantSplitView(Horizontal):
         target_y = max(0, self._viewport_scroll_y + delta)
 
         if delta > 0 and self._is_main_stream_view and self._active_global_indices is None:
-            self.sync_fixed_buffer_from_reader()
+            active_count = self._get_active_row_count()
+            if target_y + visible_rows + self._site_sync_margin >= active_count:
+                need_urgent = target_y + visible_rows >= active_count
+                self.sync_fixed_buffer_from_reader(force=need_urgent)
             while target_y + visible_rows >= self._get_active_row_count() - 15:
                 if not self.fetch_more_rows(100):
                     break
@@ -1631,8 +1723,12 @@ class VariantSplitView(Horizontal):
         if known_total is not None and target_row >= known_total:
             target_row = max(0, known_total - 1)
 
+        visible_rows = self._get_visible_row_count()
+        active_count = self._get_active_row_count()
         if self.reader and self._is_main_stream_view and self._active_global_indices is None:
-            self.sync_fixed_buffer_from_reader()
+            if target_row + visible_rows + self._site_sync_margin >= active_count:
+                need_urgent = target_row + 25 >= active_count
+                self.sync_fixed_buffer_from_reader(force=need_urgent)
             if hasattr(self.reader, "set_focus_row"):
                 self.reader.set_focus_row(target_row)
 
@@ -1650,13 +1746,13 @@ class VariantSplitView(Horizontal):
 
         self.current_row_idx = target_row
 
-        visible_rows = self._get_visible_row_count()
+        max_scroll_y = max(0, active_count - visible_rows)
         target_y = self._viewport_scroll_y
         if target_row < target_y:
             target_y = target_row
         elif target_row >= target_y + visible_rows:
             target_y = target_row - visible_rows + 1
-        target_y = max(0, min(self._get_max_scroll_y(), target_y))
+        target_y = max(0, min(max_scroll_y, target_y))
 
         saved_x = self.sample_table.get_current_scroll_x()
         needs_sample_window_refresh = (
@@ -1686,7 +1782,6 @@ class VariantSplitView(Horizontal):
                 )
                 if need_fixed_scroll:
                     self.fixed_table.scroll_to_safe(y=target_y)
-                    self.fixed_table.refresh()
             elif getattr(self.fixed_table, "scroll_y", 0) != target_y:
                 self.fixed_table.scroll_to_safe(y=target_y)
 
@@ -1815,7 +1910,7 @@ class VariantSplitView(Horizontal):
         ):
             return False
 
-        if self.sync_fixed_buffer_from_reader() > 0:
+        if self.sync_fixed_buffer_from_reader(force=True) > 0:
             return True
 
         current_loaded = self.fixed_buffer.row_count
@@ -1998,7 +2093,7 @@ class VariantSplitView(Horizontal):
 
     def jump_to_region(self, chrom: str, pos: int) -> bool:
         if self.reader is not None:
-            self.sync_fixed_buffer_from_reader()
+            self.sync_fixed_buffer_from_reader(force=True)
         matched = self.fixed_buffer.find_region_indices(chrom, pos, pos + 500000, limit=500)
         if not matched:
             matched = self.fixed_buffer.find_region_indices(chrom, max(0, pos - 100000), pos + 100000, limit=500)
@@ -2031,7 +2126,7 @@ class VariantSplitView(Horizontal):
                 self._record_cache[idx] = rec
             self.fixed_buffer.reset(records)
             if self.reader is not None:
-                self.sync_fixed_buffer_from_reader()
+                self.sync_fixed_buffer_from_reader(force=True)
             if self.reader:
                 if hasattr(self.reader, "get_total_variants_async") and self.reader.get_total_variants_async() is not None:
                     self.total_records_count = self.reader.get_total_variants_async()
