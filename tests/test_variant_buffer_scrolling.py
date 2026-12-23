@@ -668,6 +668,15 @@ class TestScrollPerformanceFixes(unittest.TestCase):
         self.assertEqual(sv.fixed_buffer.row_count, 60)
         self.assertGreaterEqual(reader.batch_calls, 1)
         self.assertEqual(reader.slice_calls, 0)
+
+        # Subsequent sync via pre-extracted batches invalidates _table lazily without rebuilding Arrow
+        extra = [_MinimalSite("Pf3D7_01_v3", 2000 + i * 10, f"s_{60 + i}", "A", ("T",), 50.0, "PASS") for i in range(10)]
+        reader._batches.append((60, 10, extract_minimal_site_columns(extra)))
+        reader._site_stream_done = False
+        sv._site_stream_synced_done = False
+        self.assertEqual(sv.sync_fixed_buffer_from_reader(force=True), 10)
+        self.assertEqual(sv.fixed_buffer.row_count, 70)
+        self.assertEqual(reader.slice_calls, 0)
         self.assertIsNone(sv.fixed_buffer._table)
 
 
