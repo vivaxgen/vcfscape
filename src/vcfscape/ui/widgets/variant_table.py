@@ -1833,16 +1833,18 @@ class VariantSplitView(Horizontal):
             target_col = min(n_samples - 1, cur_col + step)
             if target_col == n_samples - 1:
                 target_x = max_x
-            elif offsets and target_col < len(offsets):
-                target_x = max(0, min(max_x, int(offsets[target_col])))
+            elif offsets and target_col < len(offsets) and cur_col < len(offsets):
+                delta_x = int(offsets[target_col]) - int(offsets[cur_col])
+                target_x = max(0, min(max_x, cur_x + delta_x))
             else:
                 target_x = max(0, min(max_x, cur_x + vp_w))
         else:
             target_col = max(0, cur_col - step)
             if target_col == 0:
                 target_x = 0
-            elif offsets and target_col < len(offsets):
-                target_x = max(0, min(max_x, int(offsets[target_col])))
+            elif offsets and target_col < len(offsets) and cur_col < len(offsets):
+                delta_x = int(offsets[target_col]) - int(offsets[cur_col])
+                target_x = max(0, min(max_x, cur_x + delta_x))
             else:
                 target_x = max(0, min(max_x, cur_x - vp_w))
 

@@ -493,6 +493,11 @@ class TestScrollPerformanceFixes(unittest.TestCase):
             def get_total_variants_async(self):
                 return len(self._sites) if self.total_variants_ready else None
 
+            def get_hydrated_record(self, row_idx):
+                if 0 <= row_idx < self.streamed_until:
+                    return self._sites[row_idx].to_variant_record()
+                return None
+
         reader = CountingStreamReader(sites)
         initial = [s.to_variant_record() for s in sites[:180]]
         sv = VariantSplitView(initial, ["S0"], reader=reader)
@@ -535,7 +540,6 @@ class TestScrollPerformanceFixes(unittest.TestCase):
         refresh_calls = []
         scroll_calls = []
         orig_refresh = sv.fixed_table.refresh
-        orig_scroll = sv.fixed_table.scroll_to_safe
 
         def _track_refresh(*args, **kwargs):
             refresh_calls.append((args, kwargs))
@@ -544,8 +548,7 @@ class TestScrollPerformanceFixes(unittest.TestCase):
         def _track_scroll(x=None, y=None):
             scroll_calls.append((x, y))
             if y is not None:
-                sv.fixed_table.scroll_y = y
-            return orig_scroll(x=x, y=y)
+                sv.fixed_table._scroll_y = y
 
         sv.fixed_table.refresh = _track_refresh
         sv.fixed_table.scroll_to_safe = _track_scroll
@@ -577,14 +580,19 @@ class TestScrollPerformanceFixes(unittest.TestCase):
                 vp_w = tbl._viewport_width()
                 col0_w = tbl._col_widths[0]
                 for sx in (0, 3, col0_w, col0_w + 1, tbl._total_width + 10):
-                    tbl.scroll_x = sx
-                    for y in (0, 1, 2):
-                        strip = tbl.render_line(y)
-                        self.assertEqual(
-                            strip.cell_length,
-                            vp_w,
-                            f"{tbl.id} scroll_x={sx} y={y} expected width {vp_w}, got {strip.cell_length}",
-                        )
+                    with mock.patch.object(
+                        type(tbl),
+                        "scroll_x",
+                        new_callable=mock.PropertyMock,
+                        return_value=sx,
+                    ):
+                        for y in (0, 1, 2):
+                            strip = tbl.render_line(y)
+                            self.assertEqual(
+                                strip.cell_length,
+                                vp_w,
+                                f"{tbl.id} scroll_x={sx} y={y} expected width {vp_w}, got {strip.cell_length}",
+                            )
 
 
 if __name__ == "__main__":
