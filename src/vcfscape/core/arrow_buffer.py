@@ -12,7 +12,11 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Sequence
 
 from vcfscape.core.malaria_db import MalariaAnnotationDB
-from vcfscape.core.vcf_reader import VariantRecord
+from vcfscape.core.vcf_reader import (
+    VariantRecord,
+    _MinimalSite,
+    extract_minimal_site_columns,
+)
 
 try:
     import pyarrow as pa
@@ -117,10 +121,92 @@ class FixedArrowBuffer:
         if records:
             self.append_records(records)
 
+    def extend_column_batches(self, batches: Sequence[Any]) -> int:
+        """Extend parallel columns directly from pre-extracted Handle 1 batches (pure C list.extend)."""
+        if not batches:
+            return 0
+        loaded = self.row_count
+        cols = self._columns
+        c_chrom = cols["CHROM"]
+        c_pos = cols["POS"]
+        c_id = cols["ID"]
+        c_ref = cols["REF"]
+        c_alt = cols["ALT"]
+        c_qual = cols["QUAL"]
+        c_filter = cols["FILTER"]
+        c_info = cols["INFO"]
+        c_format = cols["FORMAT"]
+        c_gene = cols["GENE"]
+        qvals = self._qual_values
+        indels = self._is_indel
+        multis = self._is_multiallelic
+        drugs = self._is_drug
+
+        appended = 0
+        for start_row, batch_len, col_tuple in batches:
+            end_row = start_row + batch_len
+            if end_row <= loaded:
+                continue
+            if start_row > loaded:
+                # Gap before pre-extracted batch; stop cleanly so row alignment stays exact.
+                break
+            (
+                b_chrom, b_pos, b_id, b_ref, b_alt,
+                b_qual, b_filter, b_info, b_format, b_gene,
+                batch_qual, batch_indel, batch_multi, batch_drug,
+            ) = col_tuple
+            if start_row == loaded:
+                c_chrom.extend(b_chrom)
+                c_pos.extend(b_pos)
+                c_id.extend(b_id)
+                c_ref.extend(b_ref)
+                c_alt.extend(b_alt)
+                c_qual.extend(b_qual)
+                c_filter.extend(b_filter)
+                c_info.extend(b_info)
+                c_format.extend(b_format)
+                c_gene.extend(b_gene)
+                qvals.extend(batch_qual)
+                indels.extend(batch_indel)
+                multis.extend(batch_multi)
+                drugs.extend(batch_drug)
+                appended += batch_len
+                loaded += batch_len
+            else:
+                off = loaded - start_row
+                c_chrom.extend(b_chrom[off:])
+                c_pos.extend(b_pos[off:])
+                c_id.extend(b_id[off:])
+                c_ref.extend(b_ref[off:])
+                c_alt.extend(b_alt[off:])
+                c_qual.extend(b_qual[off:])
+                c_filter.extend(b_filter[off:])
+                c_info.extend(b_info[off:])
+                c_format.extend(b_format[off:])
+                c_gene.extend(b_gene[off:])
+                qvals.extend(batch_qual[off:])
+                indels.extend(batch_indel[off:])
+                multis.extend(batch_multi[off:])
+                drugs.extend(batch_drug[off:])
+                delta = batch_len - off
+                appended += delta
+                loaded += delta
+
+        if appended > 0:
+            # Invalidate cached PyArrow table lazily; materialize only inside get_arrow_table().
+            self._table = None
+        return appended
+
     def append_records(self, records: Sequence[Any]) -> None:
         if not records:
             if self._table is None:
                 self._rebuild_empty_table()
+            return
+
+        if type(records[0]) is _MinimalSite and all(type(r) is _MinimalSite for r in records):
+            self.extend_column_batches(
+                [(self.row_count, len(records), extract_minimal_site_columns(records))]
+            )
             return
 
         start_idx = self.row_count

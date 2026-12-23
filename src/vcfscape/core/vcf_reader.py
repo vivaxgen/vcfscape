@@ -11,6 +11,7 @@ High-performance Mandatory cyvcf2 Dual-Handle VCF Reader with Pre-Open Index Gua
 
 from __future__ import annotations
 
+from bisect import bisect_right
 import os
 import time
 import threading
@@ -122,6 +123,86 @@ class _MinimalSite:
             ad={},
             samples_loaded=False,
         )
+
+
+def extract_minimal_site_columns(
+    records: Sequence[_MinimalSite],
+) -> Tuple[List[Any], ...]:
+    """Extract parallel FixedArrowBuffer column lists from _MinimalSite records.
+
+    Pure read-only with respect to MalariaAnnotationDB so Handle 1 can run this
+    safely off the UI thread and hand ready-to-extend batches to FixedArrowBuffer.
+    """
+    b_chrom: List[Any] = []
+    b_pos: List[int] = []
+    b_id: List[Any] = []
+    b_ref: List[Any] = []
+    b_alt: List[str] = []
+    b_qual: List[str] = []
+    b_filter: List[Any] = []
+    b_info: List[str] = []
+    b_format: List[str] = []
+    b_gene: List[str] = []
+    batch_qual: List[Optional[float]] = []
+    batch_indel: List[bool] = []
+    batch_multi: List[bool] = []
+    batch_drug: List[bool] = []
+
+    lookup = MalariaAnnotationDB.lookup
+    a_chrom = b_chrom.append
+    a_pos = b_pos.append
+    a_id = b_id.append
+    a_ref = b_ref.append
+    a_alt = b_alt.append
+    a_qual = b_qual.append
+    a_filter = b_filter.append
+    a_info = b_info.append
+    a_format = b_format.append
+    a_gene = b_gene.append
+    a_qval = batch_qual.append
+    a_indel = batch_indel.append
+    a_multi = batch_multi.append
+    a_drug = batch_drug.append
+
+    for r in records:
+        qual_val = r.qual
+        qual_str = f"{qual_val:.0f}" if qual_val is not None else "."
+        r_alt = r.alt
+        alt_str = ",".join(r_alt) if r_alt else "."
+        ann = lookup(r.chrom, r.pos, r.ref, alt_str)
+
+        a_chrom(r.chrom)
+        a_pos(int(r.pos))
+        a_id(r.var_id or ".")
+        a_ref(r.ref)
+        a_alt(alt_str)
+        a_qual(qual_str)
+        a_filter(r.filter)
+        a_info(".")
+        a_format("GT")
+        a_gene(ann.gene if ann is not None else ".")
+
+        a_qval(qual_val)
+        a_indel(bool(r.is_indel))
+        a_multi(bool(r.is_multiallelic))
+        a_drug(ann is not None)
+
+    return (
+        b_chrom,
+        b_pos,
+        b_id,
+        b_ref,
+        b_alt,
+        b_qual,
+        b_filter,
+        b_info,
+        b_format,
+        b_gene,
+        batch_qual,
+        batch_indel,
+        batch_multi,
+        batch_drug,
+    )
 
 
 class VariantRecord:
@@ -419,6 +500,8 @@ class VcfReader:
 
         self._sample_cache = RecordLruCache(maxsize=2500 if self.has_tabix else None)
         self._site_records: List[Any] = []  # VariantRecord for initial slice, _MinimalSite for rest
+        self._site_col_batches: List[Tuple[int, int, Tuple[List[Any], ...]]] = []
+        self._site_col_starts: List[int] = []
         self._materialized_sites: Dict[int, VariantRecord] = {}
         self._site_lock = threading.RLock()
         self._records: List[VariantRecord] = []
@@ -575,8 +658,13 @@ class VcfReader:
                     batch.append(_minimal_site_from_cyvcf2(v))
                     count += 1
                     if len(batch) >= 500:
+                        col_tuple = extract_minimal_site_columns(batch)
+                        batch_len = len(batch)
                         with self._site_lock:
+                            start_row = len(self._site_records)
                             self._site_records.extend(batch)
+                            self._site_col_batches.append((start_row, batch_len, col_tuple))
+                            self._site_col_starts.append(start_row)
                         batch.clear()
                         now = time.monotonic()
                         if count % 2000 == 0 and (now - last_emit_t) >= 0.08:
@@ -584,8 +672,13 @@ class VcfReader:
                             self._emit_progress(count)
                         time.sleep(0.0001)
                 if batch and not self._stop_event.is_set() and not self._stop_workers:
+                    col_tuple = extract_minimal_site_columns(batch)
+                    batch_len = len(batch)
                     with self._site_lock:
+                        start_row = len(self._site_records)
                         self._site_records.extend(batch)
+                        self._site_col_batches.append((start_row, batch_len, col_tuple))
+                        self._site_col_starts.append(start_row)
                 with self._site_lock:
                     self._site_stream_done = True
                     if not self._stop_event.is_set() and not self._stop_workers:
@@ -875,6 +968,26 @@ class VcfReader:
             if limit is None:
                 return self._site_records[offset:]
             return self._site_records[offset: offset + limit]
+
+    def get_site_column_batches(
+        self,
+        from_row: int = 0,
+    ) -> List[Tuple[int, int, Tuple[List[Any], ...]]]:
+        """Return references to pre-extracted Handle 1 column batches overlapping [from_row, end)."""
+        if self._records:
+            return []
+        if from_row < 0:
+            from_row = 0
+        with self._site_lock:
+            if not self._site_col_batches:
+                return []
+            idx = max(0, bisect_right(self._site_col_starts, from_row) - 1)
+            start_row, batch_len, _ = self._site_col_batches[idx]
+            if start_row + batch_len <= from_row:
+                idx += 1
+            if idx >= len(self._site_col_batches):
+                return []
+            return self._site_col_batches[idx:]
 
     def _wait_for_site_index(self, target_count: int) -> None:
         while not self._site_stream_done and not self._stop_event.is_set() and not self._stop_workers:

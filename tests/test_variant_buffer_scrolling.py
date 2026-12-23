@@ -444,6 +444,44 @@ class TestFixedArrowBufferFiltering(unittest.TestCase):
         self.assertEqual(buf.get_cell_value(3, "INFO"), "GENE=Pfkelch13;MUT=C580Y")
         self.assertEqual(buf.get_cell_value(3, "FORMAT"), "GT:DP:AD")
 
+    def test_preextracted_column_batches_match_append_and_handle_offsets(self):
+        from vcfscape.core.arrow_buffer import FixedArrowBuffer
+        from vcfscape.core.vcf_reader import _MinimalSite, extract_minimal_site_columns
+
+        sites = [
+            _MinimalSite("Pf3D7_01_v3", 1000 + i * 10, f"s_{i}", "A", ("T",), 50.0, "PASS")
+            for i in range(6)
+        ]
+        sites[2] = _MinimalSite("Pf3D7_07_v3", 403625, "k76t", "A", ("T",), 99.4, "PASS")
+        sites[4] = _MinimalSite("Pf3D7_13_v3", 1725259, "c580y", "CT", ("T", "A"), None, "LowQual")
+
+        ref_buf = FixedArrowBuffer(sites)
+
+        batch_buf = FixedArrowBuffer(sites[:2])
+        b1 = (2, 2, extract_minimal_site_columns(sites[2:4]))
+        b2 = (4, 2, extract_minimal_site_columns(sites[4:6]))
+        # Already-consumed batch is a no-op
+        self.assertEqual(batch_buf.extend_column_batches([(0, 2, extract_minimal_site_columns(sites[:2]))]), 0)
+        # Gap batch stops cleanly without misaligning
+        self.assertEqual(batch_buf.extend_column_batches([b2]), 0)
+        self.assertEqual(batch_buf.row_count, 2)
+        # Aligned batches extend cleanly and preserve lazy _table = None
+        self.assertEqual(batch_buf.extend_column_batches([b1, b2]), 4)
+        self.assertIsNone(batch_buf._table)
+        self.assertEqual(batch_buf.row_count, ref_buf.row_count)
+        self.assertEqual(batch_buf._columns, ref_buf._columns)
+        self.assertEqual(batch_buf._qual_values, ref_buf._qual_values)
+        self.assertEqual(batch_buf._is_indel, ref_buf._is_indel)
+        self.assertEqual(batch_buf._is_multiallelic, ref_buf._is_multiallelic)
+        self.assertEqual(batch_buf._is_drug, ref_buf._is_drug)
+
+        # Mid-batch offset slices cleanly without duplicating rows
+        mid_buf = FixedArrowBuffer(sites[:3])
+        self.assertEqual(mid_buf.extend_column_batches([b1, b2]), 3)
+        self.assertIsNone(mid_buf._table)
+        self.assertEqual(mid_buf.row_count, 6)
+        self.assertEqual(mid_buf._columns, ref_buf._columns)
+
 
 @unittest.skipUnless(TEXTUAL_AVAILABLE, "Textual / textual-fastdatatable / pyarrow not installed in this environment")
 class TestScrollPerformanceFixes(unittest.TestCase):
@@ -593,6 +631,44 @@ class TestScrollPerformanceFixes(unittest.TestCase):
                                 vp_w,
                                 f"{tbl.id} scroll_x={sx} y={y} expected width {vp_w}, got {strip.cell_length}",
                             )
+
+    def test_sync_prefers_preextracted_column_batches(self):
+        from vcfscape.core.vcf_reader import _MinimalSite, extract_minimal_site_columns
+
+        sites = [
+            _MinimalSite("Pf3D7_01_v3", 1000 + i * 10, f"s_{i}", "A", ("T",), 50.0, "PASS")
+            for i in range(60)
+        ]
+
+        class PreextractedReader:
+            def __init__(self, all_sites):
+                self._sites = all_sites
+                self._batches = [(20, 40, extract_minimal_site_columns(all_sites[20:]))]
+                self.total_variants_ready = True
+                self.samples = ["S0"]
+                self.slice_calls = 0
+                self.batch_calls = 0
+                self._site_stream_done = True
+
+            def get_site_column_batches(self, from_row=0):
+                self.batch_calls += 1
+                return [b for b in self._batches if b[0] + b[1] > from_row]
+
+            def get_site_slice(self, offset=0, limit=None):
+                self.slice_calls += 1
+                return self._sites[offset:]
+
+            def get_total_variants_async(self):
+                return len(self._sites)
+
+        reader = PreextractedReader(sites)
+        initial = [s.to_variant_record() for s in sites[:20]]
+        sv = VariantSplitView(initial, ["S0"], reader=reader)
+
+        self.assertEqual(sv.fixed_buffer.row_count, 60)
+        self.assertGreaterEqual(reader.batch_calls, 1)
+        self.assertEqual(reader.slice_calls, 0)
+        self.assertIsNone(sv.fixed_buffer._table)
 
 
 if __name__ == "__main__":

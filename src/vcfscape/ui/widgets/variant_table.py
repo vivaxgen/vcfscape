@@ -1016,10 +1016,24 @@ class VariantSplitView(Horizontal):
 
         # Populate FixedArrowBuffer with all initial core site rows (and any already-streamed Handle 1 rows)
         self.fixed_buffer = FixedArrowBuffer(records)
-        if self.reader is not None and hasattr(self.reader, "get_site_slice"):
-            extra_sites = self.reader.get_site_slice(self.fixed_buffer.row_count)
-            if extra_sites:
-                self.fixed_buffer.append_records(extra_sites)
+        if self.reader is not None:
+            loaded0 = self.fixed_buffer.row_count
+            init_appended = 0
+            if hasattr(self.reader, "get_site_column_batches"):
+                init_batches = self.reader.get_site_column_batches(loaded0)
+                if init_batches:
+                    init_appended = self.fixed_buffer.extend_column_batches(init_batches)
+                if init_appended == 0 and init_batches and init_batches[0][0] > loaded0 and hasattr(self.reader, "get_site_slice"):
+                    extra_sites = self.reader.get_site_slice(loaded0)
+                    if extra_sites:
+                        self.fixed_buffer.append_records(extra_sites)
+                        init_appended = len(extra_sites)
+            elif hasattr(self.reader, "get_site_slice"):
+                extra_sites = self.reader.get_site_slice(loaded0)
+                if extra_sites:
+                    self.fixed_buffer.append_records(extra_sites)
+                    init_appended = len(extra_sites)
+            if init_appended:
                 self._observed_variant_count = max(self._observed_variant_count, self.fixed_buffer.row_count)
 
         # Populate SampleArrowBuffer with ONLY the initial visible viewport slice
@@ -1385,13 +1399,30 @@ class VariantSplitView(Horizontal):
         self._last_site_sync_t = now
 
         loaded = self.fixed_buffer.row_count
-        new_sites = self.reader.get_site_slice(loaded)
-        if not new_sites:
+        appended = 0
+        if hasattr(self.reader, "get_site_column_batches"):
+            batches = self.reader.get_site_column_batches(loaded)
+            if batches:
+                appended = self.fixed_buffer.extend_column_batches(batches)
+            if appended == 0 and (
+                (batches and batches[0][0] > loaded)
+                or getattr(self.reader, "_site_stream_done", False)
+            ):
+                new_sites = self.reader.get_site_slice(self.fixed_buffer.row_count)
+                if new_sites:
+                    self.fixed_buffer.append_records(new_sites)
+                    appended = len(new_sites)
+        else:
+            new_sites = self.reader.get_site_slice(loaded)
+            if new_sites:
+                self.fixed_buffer.append_records(new_sites)
+                appended = len(new_sites)
+
+        if appended == 0:
             if getattr(self.reader, "_site_stream_done", False):
                 self._site_stream_synced_done = True
             return 0
 
-        self.fixed_buffer.append_records(new_sites)
         if getattr(self.reader, "_site_stream_done", False):
             self._site_stream_synced_done = True
         self._observed_variant_count = max(self._observed_variant_count, self.fixed_buffer.row_count)
@@ -1429,7 +1460,7 @@ class VariantSplitView(Horizontal):
                 self._sync_sample_viewport_window(saved_y, saved_x=saved_x)
 
             self._sync_sample_vertical_scrollbar()
-        return len(new_sites)
+        return appended
 
     def update_counting_progress(self, count: int) -> None:
         if count > self._observed_variant_count:
