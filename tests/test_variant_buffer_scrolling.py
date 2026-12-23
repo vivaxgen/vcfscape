@@ -661,6 +661,11 @@ class TestScrollPerformanceFixes(unittest.TestCase):
             def get_total_variants_async(self):
                 return len(self._sites)
 
+            def get_hydrated_record(self, row_idx):
+                if 0 <= row_idx < len(self._sites):
+                    return self._sites[row_idx].to_variant_record()
+                return None
+
         reader = PreextractedReader(sites)
         initial = [s.to_variant_record() for s in sites[:20]]
         sv = VariantSplitView(initial, ["S0"], reader=reader)
