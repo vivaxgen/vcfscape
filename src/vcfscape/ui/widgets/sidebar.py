@@ -70,9 +70,9 @@ class CellInspector(Widget):
 
         text.append("GT: ", style="dim")
         gt_style = "bold magenta" if "Het" in gt_desc else ("bold cyan" if "Alt" in gt_desc else "dim white")
-        text.append(f"{gt} {gt_desc}  ", style=gt_style)
+        text.append(f"{gt} {gt_desc}\n", style=gt_style)
         text.append("DP: ", style="dim")
-        text.append(f"{dp}x  ", style="bold green")
+        text.append(f"{dp}x\n", style="bold green")
         text.append("GQ: ", style="dim")
         text.append(f"{gq}\n", style="white")
 
