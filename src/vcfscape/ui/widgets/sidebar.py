@@ -46,7 +46,7 @@ class CellInspector(Widget):
             text.append(" (Select cell to inspect)", style="dim italic")
             return text
 
-        text.append(" CELL INSPECTOR ", style="bold black on bright_yellow")
+        text.append(" CELL INSPECTOR\n", style="bold black on bright_yellow")
         text.append(f" [{self.sample_id}]\n", style="bold white")
 
         if self.loading:
