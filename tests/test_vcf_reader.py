@@ -135,6 +135,290 @@ class TestSamplePayloadExtraction(unittest.TestCase):
         self.assertEqual(sd["S7"], {"GT": "./.", "DP": ".", "AD": ".", "GQ": "."})
         self.assertEqual(gt["S7"], (-1,))
 
+        # Verify Mapping contract compatibility (iteration, len, contains, items, dict)
+        self.assertEqual(len(sd), 7)
+        self.assertIn("S1", sd)
+        self.assertNotIn("MISSING", sd)
+        self.assertIsNone(sd.get("MISSING"))
+        self.assertEqual(list(sd.keys()), samples)
+        self.assertEqual(dict(payload["depths"]), {"S1": 25, "S2": 0, "S3": 10, "S4": 42, "S5": 30, "S6": 0, "S7": 0})
+        self.assertEqual(payload["ad"]["S1"], [10, 15])
+        self.assertEqual(payload["ad"]["S3"], [])
+
+    def test_lazy_payload_prefers_genotype_array_and_decodes_on_demand(self):
+        from vcfscape.core.vcf_reader import _sample_payload_from_cyvcf2
+
+        class _FakeNumpyLike:
+            def __init__(self, rows, shape=None):
+                self._rows = rows
+                self.shape = shape if shape is not None else (len(rows),)
+
+            def reshape(self, _shape):
+                return self
+
+            def __getitem__(self, idx):
+                return self._rows[idx]
+
+        class _CountingRows:
+            def __init__(self, rows):
+                self._rows = rows
+                self.shape = (len(rows), len(rows[0]) if rows else 0)
+                self.accessed = []
+
+            def __getitem__(self, idx):
+                self.accessed.append(idx)
+                return self._rows[idx]
+
+        gt_rows = _CountingRows([
+            [0, 1, 0],   # S1: unphased diploid 0/1
+            [1, -2, 0],  # S2: haploid padded with vector-end -2 -> "1"
+            [1, 0, 1],   # S3: phased diploid 1|0
+        ])
+
+        class _FakeGenotype:
+            def array(self):
+                return gt_rows
+
+        class _FakeVariant:
+            FORMAT = ["GT", "DP", "AD", "GQ"]
+            INFO = {"DP": 60}
+            genotype = _FakeGenotype()
+
+            def format(self, tag):
+                if tag == "DP":
+                    return _FakeNumpyLike([12, 20, 30], shape=(3,))
+                if tag == "GQ":
+                    return _FakeNumpyLike([90, 80, 70], shape=(3,))
+                if tag == "AD":
+                    return _FakeNumpyLike([[5, 7], [0, 20], [10, 20]], shape=(3, 2))
+                return None
+
+        payload = _sample_payload_from_cyvcf2(_FakeVariant(), ["S1", "S2", "S3"])
+        # No sample row decoded until accessed
+        self.assertEqual(gt_rows.accessed, [])
+
+        # Accessing S2 decodes only S2 (and handles -2 vector-end padding cleanly)
+        self.assertEqual(payload["sample_data"].get("S2"), {"GT": "1", "DP": 20, "AD": "0,20", "GQ": 80})
+        self.assertEqual(gt_rows.accessed, [1])
+        # Repeated access is memoized
+        self.assertEqual(payload["genotypes"]["S2"], (1,))
+        self.assertEqual(gt_rows.accessed, [1])
+        self.assertEqual(payload["sample_data"]["S3"]["GT"], "1|0")
+        self.assertEqual(gt_rows.accessed, [1, 2])
+
+
+class TestTabixHandle2Optimizations(unittest.TestCase):
+    """Tests POS-first filtering, mid-scan cancellation, persistent handle reuse, and debounce."""
+
+    def _make_stub_reader(self, sites, samples):
+        import threading
+        from vcfscape.core.indexer import RecordLruCache
+
+        r = VcfReader.__new__(VcfReader)
+        r.filepath = "/fake/test.vcf.gz"
+        r.has_tabix = True
+        r.samples = list(samples)
+        r._sample_to_idx = {s: i for i, s in enumerate(samples)}
+        r._site_records = list(sites)
+        r._site_lock = threading.RLock()
+        r._sample_cache = RecordLruCache(maxsize=100)
+        r._sample_cond = threading.Condition()
+        r._pending_indices = None
+        r._priority_indices = set()
+        r._priority_version = 0
+        r._hydrate_debounce_s = 0.03
+        r._stop_event = threading.Event()
+        r._stop_workers = False
+        r._hydration_callbacks = []
+        return r
+
+    def test_pos_first_filter_skips_ref_alt_on_bystander_records(self):
+        from vcfscape.core.vcf_reader import _MinimalSite
+
+        sites = [
+            _MinimalSite("Pf3D7_01_v3", 100, "r0", "A", ("T",), 50.0, "PASS"),
+            _MinimalSite("Pf3D7_01_v3", 120, "r1", "G", ("C",), 50.0, "PASS"),
+        ]
+        reader = self._make_stub_reader(sites, ["S0"])
+
+        class _GuardVariant:
+            def __init__(self, pos, ref, alt):
+                self.POS = pos
+                self._ref = ref
+                self._alt = alt
+                self.FORMAT = ["GT"]
+                self.INFO = {}
+                self.genotypes = [[0, 1, False]]
+                self.ref_reads = 0
+                self.alt_reads = 0
+
+            @property
+            def REF(self):
+                self.ref_reads += 1
+                return self._ref
+
+            @property
+            def ALT(self):
+                self.alt_reads += 1
+                return self._alt
+
+            def format(self, _tag):
+                return None
+
+        bystander = _GuardVariant(105, "C", ["G"])
+        hit = _GuardVariant(120, "G", ["C"])
+
+        class _FakeTabixVcf:
+            def __init__(self):
+                self.closed = False
+
+            def __call__(self, _region):
+                return [bystander, hit]
+
+            def close(self):
+                self.closed = True
+
+        fake_vcf = _FakeTabixVcf()
+        hydrated = reader._hydrate_indices_tabix([1], tabix_vcf=fake_vcf)
+        self.assertEqual(hydrated, [1])
+        self.assertEqual(bystander.ref_reads, 0)
+        self.assertEqual(bystander.alt_reads, 0)
+        self.assertGreaterEqual(hit.ref_reads, 1)
+        self.assertGreaterEqual(hit.alt_reads, 1)
+        # Caller-owned handle must NOT be closed by _hydrate_indices_tabix
+        self.assertFalse(fake_vcf.closed)
+
+    def test_mid_scan_cancellation_stops_on_priority_version_change(self):
+        from vcfscape.core.vcf_reader import _MinimalSite
+
+        sites = [
+            _MinimalSite("Pf3D7_01_v3", 100, "r0", "A", ("T",), 50.0, "PASS"),
+            _MinimalSite("Pf3D7_01_v3", 110, "r1", "A", ("T",), 50.0, "PASS"),
+        ]
+        reader = self._make_stub_reader(sites, ["S0"])
+        reader._priority_version = 1
+
+        class _V:
+            FORMAT = ["GT"]
+            INFO = {}
+            genotypes = [[0, 1, False]]
+
+            def __init__(self, pos):
+                self.POS = pos
+                self.REF = "A"
+                self.ALT = ["T"]
+
+            def format(self, _tag):
+                return None
+
+        visited = []
+
+        def _gen(_region):
+            visited.append(100)
+            yield _V(100)
+            # Simulate a newer scroll request superseding this scan
+            reader._priority_version = 2
+            visited.append(110)
+            yield _V(110)
+
+        class _FakeTabixVcf:
+            def __call__(self, region):
+                return _gen(region)
+
+        hydrated = reader._hydrate_indices_tabix(
+            [0, 1],
+            tabix_vcf=_FakeTabixVcf(),
+            cancel_version=1,
+        )
+        self.assertEqual(hydrated, [0])
+        self.assertEqual(visited, [100, 110])
+        self.assertFalse(reader._sample_cache.contains(1))
+
+    def test_indexed_worker_reuses_handle_coalesces_burst_and_closes_on_stop(self):
+        import threading
+        import time
+        from unittest import mock
+        from vcfscape.core.vcf_reader import _MinimalSite
+
+        sites = [
+            _MinimalSite("Pf3D7_01_v3", 100 + i * 10, f"r{i}", "A", ("T",), 50.0, "PASS")
+            for i in range(6)
+        ]
+        reader = self._make_stub_reader(sites, ["S0"])
+        reader._hydrate_debounce_s = 0.04
+
+        class _V:
+            FORMAT = ["GT"]
+            INFO = {}
+            genotypes = [[0, 1, False]]
+
+            def __init__(self, pos):
+                self.POS = pos
+                self.REF = "A"
+                self.ALT = ["T"]
+
+            def format(self, _tag):
+                return None
+
+        opened = []
+        queried_regions = []
+        hydrated_events = []
+        first_done = threading.Event()
+        second_done = threading.Event()
+
+        class _FakeTabixVcf:
+            def __init__(self, _path):
+                self.closed = False
+                opened.append(self)
+
+            def __call__(self, region):
+                queried_regions.append(region)
+                chrom, bounds = region.split(":")
+                lo, hi = map(int, bounds.split("-"))
+                return [_V(s.pos) for s in sites if s.chrom == chrom and lo <= s.pos <= hi]
+
+            def close(self):
+                self.closed = True
+
+        def _on_hydrated(idxs):
+            hydrated_events.append(list(idxs))
+            if 2 in idxs:
+                first_done.set()
+            if 5 in idxs:
+                second_done.set()
+
+        reader._hydration_callbacks.append(_on_hydrated)
+
+        fake_cyvcf2 = mock.MagicMock()
+        fake_cyvcf2.VCF.side_effect = _FakeTabixVcf
+
+        with mock.patch("vcfscape.core.vcf_reader.cyvcf2", fake_cyvcf2):
+            reader._start_sample_hydration_worker()
+            try:
+                # Rapid scroll burst should coalesce into a single Tabix query for [2]
+                reader.request_sample_indices([0])
+                time.sleep(0.005)
+                reader.request_sample_indices([1])
+                time.sleep(0.005)
+                reader.request_sample_indices([2])
+                self.assertTrue(first_done.wait(timeout=1.0))
+
+                # Second request after settle should reuse the exact same Tabix handle
+                reader.request_sample_indices([5])
+                self.assertTrue(second_done.wait(timeout=1.0))
+            finally:
+                reader._stop_workers = True
+                reader._stop_event.set()
+                with reader._sample_cond:
+                    reader._sample_cond.notify_all()
+                reader._sample_thread.join(timeout=1.0)
+
+        self.assertEqual(len(opened), 1)
+        self.assertTrue(opened[0].closed)
+        self.assertEqual(len(queried_regions), 2)
+        self.assertEqual(hydrated_events, [[2], [5]])
+
 
 if __name__ == "__main__":
     unittest.main()
+

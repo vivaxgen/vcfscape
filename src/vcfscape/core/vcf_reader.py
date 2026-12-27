@@ -12,10 +12,11 @@ High-performance Mandatory cyvcf2 Dual-Handle VCF Reader with Pre-Open Index Gua
 from __future__ import annotations
 
 from bisect import bisect_right
+from collections.abc import Mapping
 import os
 import time
 import threading
-from typing import List, Dict, Any, Optional, Tuple, Callable, Sequence, Set
+from typing import Iterator, List, Dict, Any, Optional, Tuple, Callable, Sequence, Set
 
 from vcfscape.core.malaria_db import MalariaAnnotationDB, MarkerAnnotation
 from vcfscape.core.indexer import RecordLruCache
@@ -346,119 +347,357 @@ def _site_record_from_cyvcf2(v: Any) -> VariantRecord:
     )
 
 
-def _sample_payload_from_cyvcf2(v: Any, samples: List[str]) -> Dict[str, Any]:
-    """Extract sample payload (GT, DP, AD, GQ) + INFO/FORMAT from a full-sample cyvcf2 variant."""
+def _decode_gt_entry(raw_gt: Any) -> Tuple[Tuple[int, ...], str]:
+    """Decode one sample's genotype row (cyvcf2 numpy row or Python list) into (tuple, str)."""
+    gt_len_raw = len(raw_gt)
+    if gt_len_raw == 0:
+        return ((-1,), ".")
+    if gt_len_raw == 1:
+        g0 = int(raw_gt[0])
+        return ((g0,), str(g0) if g0 >= 0 else ".")
+
+    phase = raw_gt[-1]
+    sep = "|" if (phase is True or phase == 1) else "/"
+    alleles = raw_gt[:-1]
+    a_len = len(alleles)
+    if a_len == 2:
+        g0 = int(alleles[0])
+        g1 = int(alleles[1])
+        if g1 == -2:
+            # cyvcf2 vector-end padding for haploid sample in a mixed-ploidy site
+            return ((g0,), str(g0) if g0 >= 0 else ".")
+        s0 = str(g0) if g0 >= 0 else "."
+        s1 = str(g1) if g1 >= 0 else "."
+        return ((g0, g1), f"{s0}{sep}{s1}")
+    if a_len == 1:
+        g0 = int(alleles[0])
+        return ((g0,), str(g0) if g0 >= 0 else ".")
+    if a_len == 0:
+        return ((-1,), ".")
+
+    gt_list: List[int] = []
+    gt_parts: List[str] = []
+    for g in alleles:
+        gi = int(g)
+        if gi == -2:
+            continue
+        gt_list.append(gi)
+        gt_parts.append(str(gi) if gi >= 0 else ".")
+    if not gt_list:
+        return ((-1,), ".")
+    return (tuple(gt_list), sep.join(gt_parts))
+
+
+def _detach_format_1d(arr: Any) -> Tuple[Any, int]:
+    """Keep a 1D indexable buffer (numpy view preferred, else .tolist()) and its length."""
+    if arr is None:
+        return (None, 0)
+    reshaped = arr.reshape(-1)
+    if hasattr(reshaped, "shape") and hasattr(reshaped, "__getitem__"):
+        return (reshaped, int(reshaped.shape[0]))
+    data = reshaped.tolist()
+    return (data, len(data) if data is not None else 0)
+
+
+def _detach_format_2d(arr: Any) -> Tuple[Any, int]:
+    """Keep a 2D indexable buffer (numpy array preferred, else .tolist()) and its row count."""
+    if arr is None:
+        return (None, 0)
+    if hasattr(arr, "shape") and hasattr(arr, "__getitem__"):
+        return (arr, int(arr.shape[0]))
+    data = arr.tolist()
+    return (data, len(data) if data is not None else 0)
+
+
+class _LazySamplePayload:
+    """Compact detached raw sample arrays decoded lazily per sample and tag."""
+
+    __slots__ = (
+        "samples",
+        "sample_index",
+        "gt_data",
+        "gt_len",
+        "dp_data",
+        "dp_len",
+        "gq_data",
+        "gq_len",
+        "ad_data",
+        "ad_len",
+        "_gt_cache",
+        "_dp_cache",
+        "_ad_cache",
+        "_sd_cache",
+    )
+
+    def __init__(
+        self,
+        samples: List[str],
+        sample_index: Dict[str, int],
+        gt_data: Any,
+        gt_len: int,
+        dp_data: Any,
+        dp_len: int,
+        gq_data: Any,
+        gq_len: int,
+        ad_data: Any,
+        ad_len: int,
+    ):
+        self.samples = samples
+        self.sample_index = sample_index
+        self.gt_data = gt_data
+        self.gt_len = gt_len
+        self.dp_data = dp_data
+        self.dp_len = dp_len
+        self.gq_data = gq_data
+        self.gq_len = gq_len
+        self.ad_data = ad_data
+        self.ad_len = ad_len
+        self._gt_cache: Dict[int, Tuple[Tuple[int, ...], str]] = {}
+        self._dp_cache: Dict[int, int] = {}
+        self._ad_cache: Dict[int, Tuple[List[int], str]] = {}
+        self._sd_cache: Dict[str, Dict[str, Any]] = {}
+
+    def decode_gt(self, idx: int) -> Tuple[Tuple[int, ...], str]:
+        cached = self._gt_cache.get(idx)
+        if cached is not None:
+            return cached
+        if self.gt_data is not None and idx < self.gt_len:
+            res = _decode_gt_entry(self.gt_data[idx])
+        else:
+            res = ((-1,), "./.")
+        self._gt_cache[idx] = res
+        return res
+
+    def decode_dp_raw(self, idx: int) -> int:
+        cached = self._dp_cache.get(idx)
+        if cached is not None:
+            return cached
+        raw_dp = int(self.dp_data[idx]) if (self.dp_data is not None and idx < self.dp_len) else -1
+        self._dp_cache[idx] = raw_dp
+        return raw_dp
+
+    def decode_gq_display(self, idx: int) -> Any:
+        raw_gq = int(self.gq_data[idx]) if (self.gq_data is not None and idx < self.gq_len) else -1
+        return raw_gq if raw_gq >= 0 else "."
+
+    def decode_ad(self, idx: int) -> Tuple[List[int], str]:
+        cached = self._ad_cache.get(idx)
+        if cached is not None:
+            return cached
+        if self.ad_data is not None and idx < self.ad_len:
+            ad_vals: List[int] = []
+            ad_parts: List[str] = []
+            for x in self.ad_data[idx]:
+                if x >= 0:
+                    xi = int(x)
+                    ad_vals.append(xi)
+                    ad_parts.append(str(xi))
+            res = (ad_vals, ",".join(ad_parts) if ad_parts else ".")
+        else:
+            res = ([], ".")
+        self._ad_cache[idx] = res
+        return res
+
+    def decode_sample_dict(self, sample_id: str, idx: int) -> Dict[str, Any]:
+        cached = self._sd_cache.get(sample_id)
+        if cached is not None:
+            return cached
+        _, gt_str = self.decode_gt(idx)
+        raw_dp = self.decode_dp_raw(idx)
+        gq_display = self.decode_gq_display(idx)
+        _, ad_str = self.decode_ad(idx)
+        entry = {
+            "GT": gt_str,
+            "DP": raw_dp if raw_dp >= 0 else ".",
+            "AD": ad_str,
+            "GQ": gq_display,
+        }
+        self._sd_cache[sample_id] = entry
+        return entry
+
+
+class _LazySampleDataMap(Mapping):
+    """Read-only dict-compatible view over per-sample {GT, DP, AD, GQ} dicts."""
+
+    __slots__ = ("_payload",)
+
+    def __init__(self, payload: _LazySamplePayload):
+        self._payload = payload
+
+    def __getitem__(self, sample_id: str) -> Dict[str, Any]:
+        idx = self._payload.sample_index[sample_id]
+        return self._payload.decode_sample_dict(sample_id, idx)
+
+    def get(self, sample_id: str, default: Any = None) -> Any:
+        idx = self._payload.sample_index.get(sample_id)
+        if idx is None:
+            return default
+        return self._payload.decode_sample_dict(sample_id, idx)
+
+    def __contains__(self, sample_id: object) -> bool:
+        return sample_id in self._payload.sample_index
+
+    def __len__(self) -> int:
+        return len(self._payload.sample_index)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._payload.sample_index)
+
+
+class _LazyGenotypesMap(Mapping):
+    """Read-only dict-compatible view over per-sample genotype allele tuples."""
+
+    __slots__ = ("_payload",)
+
+    def __init__(self, payload: _LazySamplePayload):
+        self._payload = payload
+
+    def __getitem__(self, sample_id: str) -> Tuple[int, ...]:
+        idx = self._payload.sample_index[sample_id]
+        return self._payload.decode_gt(idx)[0]
+
+    def get(self, sample_id: str, default: Any = None) -> Any:
+        idx = self._payload.sample_index.get(sample_id)
+        if idx is None:
+            return default
+        return self._payload.decode_gt(idx)[0]
+
+    def __contains__(self, sample_id: object) -> bool:
+        return sample_id in self._payload.sample_index
+
+    def __len__(self) -> int:
+        return len(self._payload.sample_index)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._payload.sample_index)
+
+
+class _LazyDepthsMap(Mapping):
+    """Read-only dict-compatible view over per-sample integer depth values."""
+
+    __slots__ = ("_payload",)
+
+    def __init__(self, payload: _LazySamplePayload):
+        self._payload = payload
+
+    def __getitem__(self, sample_id: str) -> int:
+        idx = self._payload.sample_index[sample_id]
+        raw_dp = self._payload.decode_dp_raw(idx)
+        return raw_dp if raw_dp >= 0 else 0
+
+    def get(self, sample_id: str, default: Any = None) -> Any:
+        idx = self._payload.sample_index.get(sample_id)
+        if idx is None:
+            return default
+        raw_dp = self._payload.decode_dp_raw(idx)
+        return raw_dp if raw_dp >= 0 else 0
+
+    def __contains__(self, sample_id: object) -> bool:
+        return sample_id in self._payload.sample_index
+
+    def __len__(self) -> int:
+        return len(self._payload.sample_index)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._payload.sample_index)
+
+
+class _LazyADMap(Mapping):
+    """Read-only dict-compatible view over per-sample allelic depth lists."""
+
+    __slots__ = ("_payload",)
+
+    def __init__(self, payload: _LazySamplePayload):
+        self._payload = payload
+
+    def __getitem__(self, sample_id: str) -> List[int]:
+        idx = self._payload.sample_index[sample_id]
+        return self._payload.decode_ad(idx)[0]
+
+    def get(self, sample_id: str, default: Any = None) -> Any:
+        idx = self._payload.sample_index.get(sample_id)
+        if idx is None:
+            return default
+        return self._payload.decode_ad(idx)[0]
+
+    def __contains__(self, sample_id: object) -> bool:
+        return sample_id in self._payload.sample_index
+
+    def __len__(self) -> int:
+        return len(self._payload.sample_index)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._payload.sample_index)
+
+
+def _sample_payload_from_cyvcf2(
+    v: Any,
+    samples: List[str],
+    sample_index: Optional[Dict[str, int]] = None,
+) -> Dict[str, Any]:
+    """Capture detached raw sample arrays from a cyvcf2 variant for lazy per-sample decoding."""
     v_format_keys = list(v.FORMAT) if v.FORMAT else ["GT"]
     try:
         info_dict = dict(v.INFO) if v.INFO else {}
     except Exception:
         info_dict = {}
 
-    sample_data: Dict[str, Dict[str, Any]] = {}
-    genotypes: Dict[str, Tuple[int, ...]] = {}
-    depths: Dict[str, int] = {}
-    ad_dict: Dict[str, List[int]] = {}
-
     if not samples:
         return {
             "info": info_dict,
             "format_keys": v_format_keys,
-            "sample_data": sample_data,
-            "genotypes": genotypes,
-            "depths": depths,
-            "ad": ad_dict,
+            "sample_data": {},
+            "genotypes": {},
+            "depths": {},
+            "ad": {},
         }
 
-    v_gt = v.genotypes if "GT" in v_format_keys or v.genotypes is not None else None
-    dp_arr = v.format("DP") if "DP" in v_format_keys else None
-    ad_arr = v.format("AD") if "AD" in v_format_keys else None
-    gq_arr = v.format("GQ") if "GQ" in v_format_keys else None
+    gt_data: Any = None
+    gt_len = 0
+    has_gt = "GT" in v_format_keys
+    # Prefer cyvcf2's C-backed genotype.array() when available; fall back to v.genotypes.
+    gt_obj = getattr(v, "genotype", None)
+    gt_arr_fn = getattr(gt_obj, "array", None) if gt_obj is not None else None
+    if callable(gt_arr_fn):
+        try:
+            gt_arr = gt_arr_fn()
+            if gt_arr is not None:
+                gt_data = gt_arr
+                gt_len = int(gt_arr.shape[0]) if hasattr(gt_arr, "shape") else len(gt_arr)
+        except Exception:
+            gt_data = None
+            gt_len = 0
+    if gt_data is None:
+        v_gt = v.genotypes if (has_gt or getattr(v, "genotypes", None) is not None) else None
+        if v_gt is not None:
+            gt_data = v_gt
+            gt_len = len(v_gt)
 
-    dp_list = dp_arr.reshape(-1).tolist() if dp_arr is not None else None
-    gq_list = gq_arr.reshape(-1).tolist() if gq_arr is not None else None
-    ad_list_all = ad_arr.tolist() if ad_arr is not None else None
+    dp_data, dp_len = _detach_format_1d(v.format("DP") if "DP" in v_format_keys else None)
+    ad_data, ad_len = _detach_format_2d(v.format("AD") if "AD" in v_format_keys else None)
+    gq_data, gq_len = _detach_format_1d(v.format("GQ") if "GQ" in v_format_keys else None)
 
-    gt_len = len(v_gt) if v_gt is not None else 0
-    dp_len = len(dp_list) if dp_list is not None else 0
-    gq_len = len(gq_list) if gq_list is not None else 0
-    ad_len = len(ad_list_all) if ad_list_all is not None else 0
-
-    for idx, s in enumerate(samples):
-        if idx < gt_len:
-            raw_gt = v_gt[idx]
-            gt_len_raw = len(raw_gt)
-            if gt_len_raw > 1:
-                alleles = raw_gt[:-1]
-                sep = "|" if raw_gt[-1] is True else "/"
-            else:
-                alleles = raw_gt
-                sep = "/"
-            if alleles:
-                a_len = len(alleles)
-                if a_len == 2:
-                    g0 = int(alleles[0])
-                    g1 = int(alleles[1])
-                    gt_tuple = (g0, g1)
-                    s0 = str(g0) if g0 >= 0 else "."
-                    s1 = str(g1) if g1 >= 0 else "."
-                    gt_str = f"{s0}{sep}{s1}"
-                elif a_len == 1:
-                    g0 = int(alleles[0])
-                    gt_tuple = (g0,)
-                    gt_str = str(g0) if g0 >= 0 else "."
-                else:
-                    gt_list = []
-                    gt_parts = []
-                    for g in alleles:
-                        gi = int(g)
-                        gt_list.append(gi)
-                        gt_parts.append(str(gi) if gi >= 0 else ".")
-                    gt_tuple = tuple(gt_list)
-                    gt_str = sep.join(gt_parts)
-            else:
-                gt_tuple = (-1,)
-                gt_str = "."
-        else:
-            gt_tuple = (-1,)
-            gt_str = "./."
-
-        genotypes[s] = gt_tuple
-
-        raw_dp = int(dp_list[idx]) if idx < dp_len else -1
-        dp_val = raw_dp if raw_dp >= 0 else 0
-        depths[s] = dp_val
-
-        raw_gq = int(gq_list[idx]) if idx < gq_len else -1
-        gq_display: Any = raw_gq if raw_gq >= 0 else "."
-
-        if idx < ad_len:
-            ad_vals = []
-            ad_parts = []
-            for x in ad_list_all[idx]:
-                if x >= 0:
-                    xi = int(x)
-                    ad_vals.append(xi)
-                    ad_parts.append(str(xi))
-            ad_str = ",".join(ad_parts) if ad_parts else "."
-        else:
-            ad_vals = []
-            ad_str = "."
-        ad_dict[s] = ad_vals
-
-        sample_data[s] = {
-            "GT": gt_str,
-            "DP": dp_val if raw_dp >= 0 else ".",
-            "AD": ad_str,
-            "GQ": gq_display,
-        }
+    resolved_index = sample_index if sample_index is not None else {s: idx for idx, s in enumerate(samples)}
+    lazy_payload = _LazySamplePayload(
+        samples=samples,
+        sample_index=resolved_index,
+        gt_data=gt_data,
+        gt_len=gt_len,
+        dp_data=dp_data,
+        dp_len=dp_len,
+        gq_data=gq_data,
+        gq_len=gq_len,
+        ad_data=ad_data,
+        ad_len=ad_len,
+    )
 
     return {
         "info": info_dict,
         "format_keys": v_format_keys,
-        "sample_data": sample_data,
-        "genotypes": genotypes,
-        "depths": depths,
-        "ad": ad_dict,
+        "sample_data": _LazySampleDataMap(lazy_payload),
+        "genotypes": _LazyGenotypesMap(lazy_payload),
+        "depths": _LazyDepthsMap(lazy_payload),
+        "ad": _LazyADMap(lazy_payload),
     }
 
 
@@ -494,6 +733,7 @@ class VcfReader:
         self.is_bcf = lower.endswith(".bcf")
         self.has_tabix = has_vcf_index(self.filepath)
         self.samples: List[str] = []
+        self._sample_to_idx: Dict[str, int] = {}
         self.contigs: List[str] = []
         self.header_lines: List[str] = []
         self.backend = "cyvcf2_dual_tabix" if self.has_tabix else "cyvcf2_dual"
@@ -514,6 +754,7 @@ class VcfReader:
         self._pending_indices: Optional[List[int]] = None
         self._priority_indices: Set[int] = set()
         self._priority_version: int = 0
+        self._hydrate_debounce_s: float = 0.03
         self._unindexed_pass_done = False
         self._focus_row: int = 0
         self._stop_event = threading.Event()
@@ -551,6 +792,7 @@ class VcfReader:
                     cid = line.split("##contig=<ID=")[1].split(",")[0].split(">")[0]
                     self.contigs.append(cid)
             self.samples = list(vcf_hdr.samples)
+            self._sample_to_idx = {s: idx for idx, s in enumerate(self.samples)}
         finally:
             try:
                 vcf_hdr.close()
@@ -698,9 +940,21 @@ class VcfReader:
         self._site_thread = threading.Thread(target=_worker, daemon=True)
         self._site_thread.start()
 
-    def _hydrate_indices_tabix(self, indices: Sequence[int]) -> List[int]:
+    def _hydrate_indices_tabix(
+        self,
+        indices: Sequence[int],
+        tabix_vcf: Any = None,
+        cancel_version: Optional[int] = None,
+    ) -> List[int]:
         """Hydrate exact global row indices via compact Tabix/CSI region clusters."""
-        if not self.samples or not indices or self._stop_event.is_set() or self._stop_workers:
+        def _is_cancelled() -> bool:
+            return (
+                self._stop_event.is_set()
+                or self._stop_workers
+                or (cancel_version is not None and self._priority_version != cancel_version)
+            )
+
+        if not self.samples or not indices or _is_cancelled():
             return []
 
         with self._site_lock:
@@ -717,15 +971,17 @@ class VcfReader:
         if not self.has_tabix:
             return hydrated
 
-        tabix_vcf = None
+        owns_handle = tabix_vcf is None
         try:
-            tabix_vcf = cyvcf2.VCF(self.filepath)
+            if owns_handle:
+                tabix_vcf = cyvcf2.VCF(self.filepath)
             by_chrom: Dict[str, List[Tuple[int, Any]]] = {}
             for i, srec in target_sites:
                 by_chrom.setdefault(srec.chrom, []).append((i, srec))
 
+            sample_index = self._sample_to_idx
             for chrom, items in by_chrom.items():
-                if self._stop_event.is_set() or self._stop_workers:
+                if _is_cancelled():
                     break
                 items.sort(key=lambda pair: (pair[1].pos, pair[0]))
 
@@ -747,28 +1003,34 @@ class VcfReader:
                     clusters.append(cur_cluster)
 
                 for cluster in clusters:
-                    if self._stop_event.is_set() or self._stop_workers:
+                    if _is_cancelled():
                         break
                     min_pos = cluster[0][1].pos
                     max_pos = cluster[-1][1].pos
+                    pos_set: Set[int] = set()
                     lookup: Dict[Tuple[int, str, str], List[int]] = {}
                     for i, s in cluster:
+                        pos_set.add(s.pos)
                         lookup.setdefault((s.pos, s.ref, s.alt_str), []).append(i)
 
                     for v in tabix_vcf(f"{chrom}:{min_pos}-{max_pos}"):
-                        if self._stop_event.is_set() or self._stop_workers:
+                        if _is_cancelled():
                             break
+                        v_pos = int(v.POS)
+                        if v_pos not in pos_set:
+                            continue
                         v_alts = ",".join(v.ALT) if v.ALT else ""
-                        k = (int(v.POS), v.REF, v_alts)
-                        if k in lookup:
-                            payload = _sample_payload_from_cyvcf2(v, self.samples)
-                            for row_i in lookup[k]:
+                        row_targets = lookup.get((v_pos, v.REF, v_alts))
+                        if row_targets is not None:
+                            payload = _sample_payload_from_cyvcf2(v, self.samples, sample_index)
+                            for row_i in row_targets:
                                 self._sample_cache.put(row_i, payload)
                                 hydrated.append(row_i)
         except Exception:
-            pass
+            if not owns_handle:
+                raise
         finally:
-            if tabix_vcf is not None:
+            if owns_handle and tabix_vcf is not None:
                 try:
                     tabix_vcf.close()
                 except Exception:
@@ -800,7 +1062,7 @@ class VcfReader:
                 if idx > last_i or self._stop_event.is_set() or self._stop_workers:
                     break
                 if idx in needed_set and not self._sample_cache.contains(idx):
-                    payload = _sample_payload_from_cyvcf2(v, self.samples)
+                    payload = _sample_payload_from_cyvcf2(v, self.samples, self._sample_to_idx)
                     self._sample_cache.put(idx, payload)
                     hydrated.append(idx)
         except Exception:
@@ -830,7 +1092,7 @@ class VcfReader:
                 if self._stop_event.is_set() or self._stop_workers:
                     break
                 if not self._sample_cache.contains(idx):
-                    payload = _sample_payload_from_cyvcf2(v, self.samples)
+                    payload = _sample_payload_from_cyvcf2(v, self.samples, self._sample_to_idx)
                     self._sample_cache.put(idx, payload)
                 batch.append(idx)
 
@@ -875,27 +1137,68 @@ class VcfReader:
             return
 
         def _indexed_worker():
-            while not self._stop_event.is_set() and not self._stop_workers:
-                req_indices: Optional[List[int]] = None
-                with self._sample_cond:
-                    while (
-                        self._pending_indices is None
-                        and not self._stop_event.is_set()
-                        and not self._stop_workers
-                    ):
-                        self._sample_cond.wait(timeout=0.25)
-                    if self._stop_event.is_set() or self._stop_workers:
-                        break
-                    req_indices = self._pending_indices
-                    self._pending_indices = None
+            tabix_vcf = None
+            try:
+                while not self._stop_event.is_set() and not self._stop_workers:
+                    req_indices: Optional[List[int]] = None
+                    req_version: int = 0
+                    with self._sample_cond:
+                        while (
+                            self._pending_indices is None
+                            and not self._stop_event.is_set()
+                            and not self._stop_workers
+                        ):
+                            self._sample_cond.wait(timeout=0.25)
+                        if self._stop_event.is_set() or self._stop_workers:
+                            break
 
-                if req_indices:
+                        # Brief coalescing window caps latency while skipping intermediate scroll bursts
+                        debounce_s = self._hydrate_debounce_s
+                        if debounce_s > 0:
+                            deadline = time.monotonic() + debounce_s
+                            while not self._stop_event.is_set() and not self._stop_workers:
+                                remaining = deadline - time.monotonic()
+                                if remaining <= 0:
+                                    break
+                                self._sample_cond.wait(timeout=remaining)
+                        if self._stop_event.is_set() or self._stop_workers:
+                            break
+
+                        req_indices = self._pending_indices
+                        req_version = self._priority_version
+                        self._pending_indices = None
+
+                    if req_indices:
+                        if tabix_vcf is None:
+                            try:
+                                tabix_vcf = cyvcf2.VCF(self.filepath)
+                            except (FileNotFoundError, OSError):
+                                break
+                            except Exception:
+                                continue
+                        try:
+                            hydrated = self._hydrate_indices_tabix(
+                                req_indices,
+                                tabix_vcf=tabix_vcf,
+                                cancel_version=req_version,
+                            )
+                        except (FileNotFoundError, OSError):
+                            break
+                        except Exception:
+                            try:
+                                tabix_vcf.close()
+                            except Exception:
+                                pass
+                            tabix_vcf = None
+                            continue
+                        if hydrated and not self._stop_event.is_set() and not self._stop_workers:
+                            self._emit_hydration(hydrated)
+            finally:
+                if tabix_vcf is not None:
                     try:
-                        hydrated = self._hydrate_indices_tabix(req_indices)
-                    except (FileNotFoundError, OSError):
-                        break
-                    if hydrated and not self._stop_event.is_set() and not self._stop_workers:
-                        self._emit_hydration(hydrated)
+                        tabix_vcf.close()
+                    except Exception:
+                        pass
 
         self._sample_thread = threading.Thread(target=_indexed_worker, daemon=True)
         self._sample_thread.start()
