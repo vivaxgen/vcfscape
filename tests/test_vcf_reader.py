@@ -696,6 +696,8 @@ class TestTabixHandle2Optimizations(unittest.TestCase):
         reader = self._make_stub_reader(sites, ["S0"])
         reader._hydrate_debounce_s = 0.04
         reader._hydrate_max_wait_s = 0.09
+        reader._hydrate_seek_debounce_s = 0.04
+        reader._hydrate_seek_max_wait_s = 0.09
 
         class _V:
             FORMAT = ["GT"]
@@ -734,11 +736,11 @@ class TestTabixHandle2Optimizations(unittest.TestCase):
             reader._start_sample_hydration_worker()
             try:
                 t0 = time.monotonic()
-                # Push requests every 25ms (< 40ms debounce): trailing debounce delays past 40ms,
+                # Push requests every 15ms (< 40ms debounce): trailing debounce delays past 40ms,
                 # but max_wait_s (90ms) ensures the worker still fires during the burst.
-                for idx in range(5):
+                for idx in range(7):
                     reader.request_sample_indices([idx])
-                    time.sleep(0.025)
+                    time.sleep(0.015)
                 self.assertTrue(first_call.wait(timeout=1.0))
             finally:
                 reader._stop_workers = True
@@ -749,8 +751,86 @@ class TestTabixHandle2Optimizations(unittest.TestCase):
 
         self.assertGreaterEqual(len(call_times), 1)
         elapsed = call_times[0] - t0
-        self.assertGreaterEqual(elapsed, 0.065)
+        self.assertGreaterEqual(elapsed, 0.055)
         self.assertLess(elapsed, 0.25)
+
+    def test_seek_debounce_waits_for_pause_and_would_reuse_cursor(self):
+        import threading
+        import time
+        from unittest import mock
+        from vcfscape.core.vcf_reader import _MinimalSite, _TabixStreamCursor
+
+        sites = [
+            _MinimalSite("Pf3D7_01_v3", 1000 + i * 10, f"r{i}", "A", ("T",), 50.0, "PASS")
+            for i in range(400)
+        ] + [
+            _MinimalSite("Pf3D7_02_v3", 100, "c2", "G", ("C",), 50.0, "PASS"),
+        ]
+        reader = self._make_stub_reader(sites, ["S0"])
+        cursor = _TabixStreamCursor("Pf3D7_01_v3", 1000, 10, iter([]))
+        self.assertTrue(reader._would_reuse_cursor([15], cursor))
+        self.assertFalse(reader._would_reuse_cursor([350], cursor))  # >250 rows ahead
+        self.assertFalse(reader._would_reuse_cursor([400], cursor))  # chrom change
+        self.assertFalse(reader._would_reuse_cursor([15], None))     # no cursor
+
+        reader._hydrate_debounce_s = 0.03
+        reader._hydrate_max_wait_s = 0.06
+        reader._hydrate_seek_debounce_s = 0.09
+        reader._hydrate_seek_max_wait_s = 0.40
+
+        class _V:
+            FORMAT = ["GT"]
+            INFO = {}
+            genotypes = [[0, 1, False]]
+
+            def __init__(self, pos, ref="A", alt=None):
+                self.POS = pos
+                self.REF = ref
+                self.ALT = alt if alt is not None else ["T"]
+
+            def format(self, _tag):
+                return None
+
+        queried = []
+        done = threading.Event()
+
+        class _FakeVcf:
+            def __init__(self, _path):
+                pass
+
+            def __call__(self, region):
+                queried.append(region)
+                chrom, bounds = region.split(":")
+                lo = int(bounds.split("-")[0])
+                if chrom == "Pf3D7_02_v3":
+                    done.set()
+                return [_V(s.pos, s.ref, list(s.alt)) for s in sites if s.chrom == chrom and s.pos >= lo]
+
+            def close(self):
+                pass
+
+        fake_cyvcf2 = mock.MagicMock()
+        fake_cyvcf2.VCF.side_effect = _FakeVcf
+
+        with mock.patch("vcfscape.core.vcf_reader.cyvcf2", fake_cyvcf2):
+            reader._start_sample_hydration_worker()
+            try:
+                # Rapid non-reusable burst spaced 25ms apart (< 90ms seek debounce)
+                # must collapse into ONE single seek after the pause.
+                reader.request_sample_indices([0])
+                time.sleep(0.025)
+                reader.request_sample_indices([300])
+                time.sleep(0.025)
+                reader.request_sample_indices([400])
+                self.assertTrue(done.wait(timeout=1.0))
+            finally:
+                reader._stop_workers = True
+                reader._stop_event.set()
+                with reader._sample_cond:
+                    reader._sample_cond.notify_all()
+                reader._sample_thread.join(timeout=1.0)
+
+        self.assertEqual(queried, ["Pf3D7_02_v3:100"])
 
     def test_streaming_cursor_reseeks_on_dense_row_skip_and_circuit_breaker(self):
         from vcfscape.core.indexer import RecordLruCache

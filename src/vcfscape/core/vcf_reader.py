@@ -881,6 +881,8 @@ class VcfReader:
         self._priority_version: int = 0
         self._hydrate_debounce_s: float = 0.05
         self._hydrate_max_wait_s: float = 0.15
+        self._hydrate_seek_debounce_s: float = 0.10
+        self._hydrate_seek_max_wait_s: float = 0.50
         self._unindexed_pass_done = False
         self._focus_row: int = 0
         self._visible_rows: int = 40
@@ -1445,6 +1447,35 @@ class VcfReader:
                 except Exception:
                     pass
 
+    def _would_reuse_cursor(
+        self,
+        indices: Sequence[int],
+        cursor: Optional[_TabixStreamCursor],
+    ) -> bool:
+        """Return True if hydrating ``indices`` can continue on ``cursor`` without re-seeking."""
+        if cursor is None or cursor.exhausted or not indices:
+            return False
+        cur_pos = cursor.pending_pos if cursor.pending_v is not None else cursor.last_pos
+        with self._site_lock:
+            n_sites = len(self._site_records)
+            first_idx: Optional[int] = None
+            for raw_i in indices:
+                i = int(raw_i)
+                if 0 <= i < n_sites and not self._sample_cache.contains(i):
+                    if first_idx is None or i < first_idx:
+                        first_idx = i
+            if first_idx is None:
+                return True
+            srec = self._site_records[first_idx]
+        if srec.chrom != cursor.chrom:
+            return False
+        row_gap = first_idx - cursor.last_row_idx
+        return (
+            srec.pos >= cur_pos
+            and (srec.pos - cur_pos) <= _TABIX_CURSOR_MAX_SKIP
+            and row_gap <= _TABIX_CURSOR_MAX_SKIP_RECORDS
+        )
+
     def _start_sample_hydration_worker(self) -> None:
         """Start Handle 2 worker: Tabix exact-index lookup if indexed, else single-pass full cache."""
         if not self.has_tabix:
@@ -1461,6 +1492,7 @@ class VcfReader:
                 while not self._stop_event.is_set() and not self._stop_workers:
                     req_indices: Optional[List[int]] = None
                     req_version: int = 0
+                    burst_start = 0.0
                     with self._sample_cond:
                         while (
                             self._pending_indices is None
@@ -1474,11 +1506,11 @@ class VcfReader:
                         # Trailing debounce resets during scroll bursts, capped by max_wait_s
                         # so continuous scrolling still hydrates periodically without thrashing.
                         debounce_s = self._hydrate_debounce_s
+                        burst_start = time.monotonic()
                         if debounce_s > 0:
                             max_wait_s = getattr(self, "_hydrate_max_wait_s", 0.15)
-                            now = time.monotonic()
-                            max_deadline = now + max(debounce_s, max_wait_s)
-                            deadline = min(now + debounce_s, max_deadline)
+                            max_deadline = burst_start + max(debounce_s, max_wait_s)
+                            deadline = min(burst_start + debounce_s, max_deadline)
                             while not self._stop_event.is_set() and not self._stop_workers:
                                 remaining = deadline - time.monotonic()
                                 if remaining <= 0:
@@ -1493,6 +1525,35 @@ class VcfReader:
                         req_indices = self._pending_indices
                         req_version = self._priority_version
                         self._pending_indices = None
+
+                    # If this target would force a fresh (reused=0) Tabix seek, wait for a
+                    # slightly longer quiet pause so rapid continuous scrolls collapse into
+                    # one seek instead of burning doomed req=0 seeks mid-flight.
+                    if (
+                        req_indices
+                        and debounce_s > 0
+                        and not self._would_reuse_cursor(req_indices, cursor_state[0])
+                    ):
+                        seek_debounce_s = getattr(self, "_hydrate_seek_debounce_s", 0.10)
+                        seek_max_wait_s = getattr(self, "_hydrate_seek_max_wait_s", 0.50)
+                        if seek_debounce_s > debounce_s:
+                            seek_max_deadline = burst_start + max(seek_debounce_s, seek_max_wait_s)
+                            seek_deadline = min(time.monotonic() + (seek_debounce_s - debounce_s), seek_max_deadline)
+                            with self._sample_cond:
+                                while not self._stop_event.is_set() and not self._stop_workers:
+                                    remaining = seek_deadline - time.monotonic()
+                                    if remaining <= 0:
+                                        break
+                                    seen_ver = self._priority_version
+                                    self._sample_cond.wait(timeout=remaining)
+                                    if self._priority_version != seen_ver:
+                                        seek_deadline = min(time.monotonic() + seek_debounce_s, seek_max_deadline)
+                                if self._pending_indices is not None:
+                                    req_indices = self._pending_indices
+                                    req_version = self._priority_version
+                                    self._pending_indices = None
+                            if self._stop_event.is_set() or self._stop_workers:
+                                break
 
                     if req_indices:
                         if tabix_vcf is None:
