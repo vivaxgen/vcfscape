@@ -14,6 +14,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from collections.abc import Mapping
 import os
+import sys
 import time
 import threading
 from typing import Iterator, List, Dict, Any, Optional, Tuple, Callable, Sequence, Set
@@ -29,6 +30,109 @@ except ImportError as exc:
     _CYVCF2_IMPORT_ERROR = exc
 
 LARGE_UNINDEXED_THRESHOLD_BYTES = 100 * 1024 * 1024  # 100 MB
+_TABIX_CLUSTER_GAP = 10_000
+_TABIX_CLUSTER_SPAN = 50_000
+_TABIX_MIN_PREFETCH = 200
+
+
+class _TabixTracer:
+    """Opt-in Tabix timing and cache-hit logger controlled by VCFSCAPE_TABIX_TRACE."""
+
+    def __init__(self, stream: Any, owns_stream: bool):
+        self._stream = stream
+        self._owns_stream = owns_stream
+        self._lock = threading.Lock()
+        self._finished = False
+        self.calls = 0
+        self.total_ms = 0.0
+        self.requested_rows = 0
+        self.requested_hydrated = 0
+        self.prefetched_rows = 0
+        self.bystanders_skipped = 0
+        self.cancelled_calls = 0
+        self.cache_hits = 0
+        self.cache_misses = 0
+
+    def record_request(self, hits: int, misses: int) -> None:
+        with self._lock:
+            self.cache_hits += hits
+            self.cache_misses += misses
+
+    def record_call(
+        self,
+        *,
+        regions: int,
+        elapsed_ms: float,
+        req_count: int,
+        req_hydrated: int,
+        prefetched: int,
+        bystanders: int,
+        cancelled: bool,
+        direction: int,
+    ) -> None:
+        with self._lock:
+            if self._finished:
+                return
+            self.calls += 1
+            self.total_ms += elapsed_ms
+            self.requested_rows += req_count
+            self.requested_hydrated += req_hydrated
+            self.prefetched_rows += prefetched
+            self.bystanders_skipped += bystanders
+            if cancelled:
+                self.cancelled_calls += 1
+            line = (
+                f"[tabix] call={self.calls} ms={elapsed_ms:.2f} regions={regions} "
+                f"req={req_hydrated}/{req_count} prefetch={prefetched} "
+                f"bystanders={bystanders} cancelled={int(cancelled)} "
+                f"dir={'+1' if direction >= 0 else '-1'}\n"
+            )
+            try:
+                self._stream.write(line)
+                self._stream.flush()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        with self._lock:
+            if self._finished:
+                return
+            self._finished = True
+            avg_ms = (self.total_ms / self.calls) if self.calls else 0.0
+            summary = (
+                f"[tabix-summary] calls={self.calls} total_ms={self.total_ms:.2f} "
+                f"avg_ms={avg_ms:.2f} req={self.requested_hydrated}/{self.requested_rows} "
+                f"prefetch={self.prefetched_rows} bystanders={self.bystanders_skipped} "
+                f"cancelled={self.cancelled_calls} cache_hits={self.cache_hits} "
+                f"cache_misses={self.cache_misses}\n"
+            )
+            try:
+                self._stream.write(summary)
+                self._stream.flush()
+            except Exception:
+                pass
+            if self._owns_stream:
+                try:
+                    self._stream.close()
+                except Exception:
+                    pass
+
+
+def _create_tabix_tracer() -> Optional[_TabixTracer]:
+    raw = os.environ.get("VCFSCAPE_TABIX_TRACE", "").strip()
+    lower = raw.lower()
+    if not raw or lower in ("0", "false", "no"):
+        return None
+    if lower in ("1", "true", "yes", "stderr"):
+        return _TabixTracer(sys.stderr, owns_stream=False)
+    try:
+        parent = os.path.dirname(os.path.abspath(raw))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        fh = open(raw, "a", encoding="utf-8", buffering=1)
+        return _TabixTracer(fh, owns_stream=True)
+    except Exception:
+        return None
 
 
 class UnindexedLargeVcfError(Exception):
@@ -757,6 +861,10 @@ class VcfReader:
         self._hydrate_debounce_s: float = 0.03
         self._unindexed_pass_done = False
         self._focus_row: int = 0
+        self._visible_rows: int = 40
+        self._scroll_dir: int = 1
+        self._last_req_anchor: Optional[int] = None
+        self._tabix_tracer: Optional[_TabixTracer] = _create_tabix_tracer()
         self._stop_event = threading.Event()
         self._stop_workers = False
 
@@ -940,13 +1048,24 @@ class VcfReader:
         self._site_thread = threading.Thread(target=_worker, daemon=True)
         self._site_thread.start()
 
+    def _compute_prefetch_limit(self) -> int:
+        raw_limit = max(_TABIX_MIN_PREFETCH, 4 * max(1, int(getattr(self, "_visible_rows", 40))))
+        cache_max = getattr(self._sample_cache, "maxsize", None)
+        if cache_max is not None and cache_max > 0:
+            return min(raw_limit, max(1, cache_max // 2))
+        return raw_limit
+
     def _hydrate_indices_tabix(
         self,
         indices: Sequence[int],
         tabix_vcf: Any = None,
         cancel_version: Optional[int] = None,
     ) -> List[int]:
-        """Hydrate exact global row indices via compact Tabix/CSI region clusters."""
+        """Hydrate exact global row indices via compact Tabix/CSI clusters with directional prefetch.
+
+        Prefetched rows are stored silently in ``_sample_cache`` while only originally
+        requested rows are returned so UI callbacks avoid redrawing off-screen rows.
+        """
         def _is_cancelled() -> bool:
             return (
                 self._stop_event.is_set()
@@ -957,6 +1076,10 @@ class VcfReader:
         if not self.samples or not indices or _is_cancelled():
             return []
 
+        scroll_dir = getattr(self, "_scroll_dir", 1)
+        prefetch_limit = self._compute_prefetch_limit()
+        tracer = getattr(self, "_tabix_tracer", None)
+
         with self._site_lock:
             n_sites = len(self._site_records)
             missing = sorted({
@@ -965,23 +1088,79 @@ class VcfReader:
             })
             if not missing:
                 return []
+            requested_set: Set[int] = set(missing)
             target_sites = [(i, self._site_records[i]) for i in missing]
+
+            # Extend sequentially in scroll direction up to prefetch_limit, stopping at
+            # chromosome boundaries, warm cache segments, >10 kb gaps, or >50 kb span.
+            prefetch_sites: List[Tuple[int, Any]] = []
+            if prefetch_limit > 0:
+                if scroll_dir >= 0:
+                    edge_idx = missing[-1]
+                    anchor_rec = self._site_records[edge_idx]
+                    anchor_chrom = anchor_rec.chrom
+                    anchor_pos = anchor_rec.pos
+                    prev_pos = anchor_pos
+                    for idx in range(edge_idx + 1, n_sites):
+                        if len(prefetch_sites) >= prefetch_limit:
+                            break
+                        if self._sample_cache.contains(idx):
+                            break
+                        srec = self._site_records[idx]
+                        if srec.chrom != anchor_chrom:
+                            break
+                        if (
+                            (srec.pos - prev_pos) > _TABIX_CLUSTER_GAP
+                            or (srec.pos - anchor_pos) > _TABIX_CLUSTER_SPAN
+                        ):
+                            break
+                        prefetch_sites.append((idx, srec))
+                        prev_pos = srec.pos
+                else:
+                    edge_idx = missing[0]
+                    anchor_rec = self._site_records[edge_idx]
+                    anchor_chrom = anchor_rec.chrom
+                    anchor_pos = anchor_rec.pos
+                    prev_pos = anchor_pos
+                    for idx in range(edge_idx - 1, -1, -1):
+                        if len(prefetch_sites) >= prefetch_limit:
+                            break
+                        if self._sample_cache.contains(idx):
+                            break
+                        srec = self._site_records[idx]
+                        if srec.chrom != anchor_chrom:
+                            break
+                        if (
+                            (prev_pos - srec.pos) > _TABIX_CLUSTER_GAP
+                            or (anchor_pos - srec.pos) > _TABIX_CLUSTER_SPAN
+                        ):
+                            break
+                        prefetch_sites.append((idx, srec))
+                        prev_pos = srec.pos
 
         hydrated: List[int] = []
         if not self.has_tabix:
             return hydrated
 
+        all_targets = target_sites + prefetch_sites
         owns_handle = tabix_vcf is None
+        t_start = time.perf_counter() if tracer is not None else 0.0
+        region_count = 0
+        prefetched_count = 0
+        bystanders_skipped = 0
+        cancelled = False
+
         try:
             if owns_handle:
                 tabix_vcf = cyvcf2.VCF(self.filepath)
             by_chrom: Dict[str, List[Tuple[int, Any]]] = {}
-            for i, srec in target_sites:
+            for i, srec in all_targets:
                 by_chrom.setdefault(srec.chrom, []).append((i, srec))
 
             sample_index = self._sample_to_idx
             for chrom, items in by_chrom.items():
                 if _is_cancelled():
+                    cancelled = True
                     break
                 items.sort(key=lambda pair: (pair[1].pos, pair[0]))
 
@@ -994,7 +1173,7 @@ class VcfReader:
                     else:
                         gap = pair[1].pos - cur_cluster[-1][1].pos
                         span = pair[1].pos - cur_cluster[0][1].pos
-                        if gap <= 10000 and span <= 50000:
+                        if gap <= _TABIX_CLUSTER_GAP and span <= _TABIX_CLUSTER_SPAN:
                             cur_cluster.append(pair)
                         else:
                             clusters.append(cur_cluster)
@@ -1004,6 +1183,7 @@ class VcfReader:
 
                 for cluster in clusters:
                     if _is_cancelled():
+                        cancelled = True
                         break
                     min_pos = cluster[0][1].pos
                     max_pos = cluster[-1][1].pos
@@ -1013,11 +1193,14 @@ class VcfReader:
                         pos_set.add(s.pos)
                         lookup.setdefault((s.pos, s.ref, s.alt_str), []).append(i)
 
+                    region_count += 1
                     for v in tabix_vcf(f"{chrom}:{min_pos}-{max_pos}"):
                         if _is_cancelled():
+                            cancelled = True
                             break
                         v_pos = int(v.POS)
                         if v_pos not in pos_set:
+                            bystanders_skipped += 1
                             continue
                         v_alts = ",".join(v.ALT) if v.ALT else ""
                         row_targets = lookup.get((v_pos, v.REF, v_alts))
@@ -1025,11 +1208,27 @@ class VcfReader:
                             payload = _sample_payload_from_cyvcf2(v, self.samples, sample_index)
                             for row_i in row_targets:
                                 self._sample_cache.put(row_i, payload)
-                                hydrated.append(row_i)
+                                if row_i in requested_set:
+                                    hydrated.append(row_i)
+                                else:
+                                    prefetched_count += 1
+                        else:
+                            bystanders_skipped += 1
         except Exception:
             if not owns_handle:
                 raise
         finally:
+            if tracer is not None:
+                tracer.record_call(
+                    regions=region_count,
+                    elapsed_ms=(time.perf_counter() - t_start) * 1000.0,
+                    req_count=len(requested_set),
+                    req_hydrated=len(hydrated),
+                    prefetched=prefetched_count,
+                    bystanders=bystanders_skipped,
+                    cancelled=cancelled,
+                    direction=scroll_dir,
+                )
             if owns_handle and tabix_vcf is not None:
                 try:
                     tabix_vcf.close()
@@ -1207,9 +1406,21 @@ class VcfReader:
         """Schedule viewport hydration for exact global row indices, coalescing superseded scrolls."""
         if not self.samples or self._stop_event.is_set() or self._stop_workers:
             return
-        missing = [int(i) for i in indices if int(i) >= 0 and not self._sample_cache.contains(int(i))]
+        raw_ints = [int(i) for i in indices if int(i) >= 0]
+        missing = [i for i in raw_ints if not self._sample_cache.contains(i)]
+        tracer = getattr(self, "_tabix_tracer", None)
+        if tracer is not None:
+            tracer.record_request(len(raw_ints) - len(missing), len(missing))
         if not missing:
             return
+        anchor = (min(missing) + max(missing)) // 2
+        prev_anchor = getattr(self, "_last_req_anchor", None)
+        if prev_anchor is not None:
+            if anchor > prev_anchor:
+                self._scroll_dir = 1
+            elif anchor < prev_anchor:
+                self._scroll_dir = -1
+        self._last_req_anchor = anchor
         with self._sample_cond:
             self._priority_indices = set(missing)
             self._priority_version += 1
@@ -1223,9 +1434,18 @@ class VcfReader:
         start = max(0, int(offset))
         self.request_sample_indices(range(start, start + int(limit)))
 
+    def set_visible_rows(self, visible_rows: int) -> None:
+        """Track viewport height so read-ahead prefetch scales to max(200, 4 * visible_rows)."""
+        self._visible_rows = max(1, int(visible_rows))
+
     def set_focus_row(self, row_idx: int) -> None:
-        """Track active cursor row."""
-        self._focus_row = max(0, row_idx)
+        """Track active cursor row and infer scroll direction for read-ahead prefetch."""
+        new_row = max(0, int(row_idx))
+        if new_row > self._focus_row:
+            self._scroll_dir = 1
+        elif new_row < self._focus_row:
+            self._scroll_dir = -1
+        self._focus_row = new_row
 
     def add_hydration_callback(self, cb: Callable[[List[int]], None]) -> None:
         self._hydration_callbacks.append(cb)
@@ -1584,3 +1804,6 @@ class VcfReader:
                     t.join(timeout=timeout)
                 except Exception:
                     pass
+        tracer = getattr(self, "_tabix_tracer", None)
+        if tracer is not None:
+            tracer.close()

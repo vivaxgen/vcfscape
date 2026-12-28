@@ -1542,6 +1542,8 @@ class VariantSplitView(Horizontal):
         """
         active_count = self._get_active_row_count()
         visible_rows = max(1, self._get_visible_row_count())
+        if self.reader is not None and hasattr(self.reader, "set_visible_rows"):
+            self.reader.set_visible_rows(visible_rows)
         max_top = max(0, active_count - visible_rows)
         clamped_top = max(0, min(max_top, int(viewport_top)))
         self._viewport_scroll_y = clamped_top

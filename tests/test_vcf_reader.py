@@ -343,6 +343,8 @@ class TestTabixHandle2Optimizations(unittest.TestCase):
         sites = [
             _MinimalSite("Pf3D7_01_v3", 100 + i * 10, f"r{i}", "A", ("T",), 50.0, "PASS")
             for i in range(6)
+        ] + [
+            _MinimalSite("Pf3D7_02_v3", 500, "r6", "G", ("C",), 50.0, "PASS")
         ]
         reader = self._make_stub_reader(sites, ["S0"])
         reader._hydrate_debounce_s = 0.04
@@ -352,10 +354,10 @@ class TestTabixHandle2Optimizations(unittest.TestCase):
             INFO = {}
             genotypes = [[0, 1, False]]
 
-            def __init__(self, pos):
+            def __init__(self, pos, ref="A", alt=None):
                 self.POS = pos
-                self.REF = "A"
-                self.ALT = ["T"]
+                self.REF = ref
+                self.ALT = alt if alt is not None else ["T"]
 
             def format(self, _tag):
                 return None
@@ -375,7 +377,7 @@ class TestTabixHandle2Optimizations(unittest.TestCase):
                 queried_regions.append(region)
                 chrom, bounds = region.split(":")
                 lo, hi = map(int, bounds.split("-"))
-                return [_V(s.pos) for s in sites if s.chrom == chrom and lo <= s.pos <= hi]
+                return [_V(s.pos, s.ref, list(s.alt)) for s in sites if s.chrom == chrom and lo <= s.pos <= hi]
 
             def close(self):
                 self.closed = True
@@ -384,7 +386,7 @@ class TestTabixHandle2Optimizations(unittest.TestCase):
             hydrated_events.append(list(idxs))
             if 2 in idxs:
                 first_done.set()
-            if 5 in idxs:
+            if 6 in idxs:
                 second_done.set()
 
         reader._hydration_callbacks.append(_on_hydrated)
@@ -395,7 +397,7 @@ class TestTabixHandle2Optimizations(unittest.TestCase):
         with mock.patch("vcfscape.core.vcf_reader.cyvcf2", fake_cyvcf2):
             reader._start_sample_hydration_worker()
             try:
-                # Rapid scroll burst should coalesce into a single Tabix query for [2]
+                # Rapid scroll burst should coalesce into a single Tabix query for [2] (+ silent prefetch 3..5)
                 reader.request_sample_indices([0])
                 time.sleep(0.005)
                 reader.request_sample_indices([1])
@@ -403,8 +405,12 @@ class TestTabixHandle2Optimizations(unittest.TestCase):
                 reader.request_sample_indices([2])
                 self.assertTrue(first_done.wait(timeout=1.0))
 
-                # Second request after settle should reuse the exact same Tabix handle
+                # Prefetched row 5 is already cached; requesting it triggers no extra query
+                self.assertTrue(reader._sample_cache.contains(5))
                 reader.request_sample_indices([5])
+
+                # Second request on another chromosome reuses the exact same Tabix handle
+                reader.request_sample_indices([6])
                 self.assertTrue(second_done.wait(timeout=1.0))
             finally:
                 reader._stop_workers = True
@@ -416,9 +422,161 @@ class TestTabixHandle2Optimizations(unittest.TestCase):
         self.assertEqual(len(opened), 1)
         self.assertTrue(opened[0].closed)
         self.assertEqual(len(queried_regions), 2)
-        self.assertEqual(hydrated_events, [[2], [5]])
+        self.assertEqual(hydrated_events, [[2], [6]])
+
+    def test_directional_prefetch_scaling_and_boundaries(self):
+        from vcfscape.core.indexer import RecordLruCache
+        from vcfscape.core.vcf_reader import _MinimalSite
+
+        # 400 dense sites on chrom1 (10 bp apart) + 1 site after >10kb gap + 1 on chrom2
+        sites = [
+            _MinimalSite("Pf3D7_01_v3", 1000 + i * 10, f"r{i}", "A", ("T",), 50.0, "PASS")
+            for i in range(400)
+        ] + [
+            _MinimalSite("Pf3D7_01_v3", 20000, "gap", "A", ("T",), 50.0, "PASS"),
+            _MinimalSite("Pf3D7_02_v3", 100, "c2", "A", ("T",), 50.0, "PASS"),
+        ]
+
+        class _V:
+            FORMAT = ["GT"]
+            INFO = {}
+            genotypes = [[0, 1, False]]
+
+            def __init__(self, pos):
+                self.POS = pos
+                self.REF = "A"
+                self.ALT = ["T"]
+
+            def format(self, _tag):
+                return None
+
+        class _FakeTabixVcf:
+            def __call__(self, region):
+                chrom, bounds = region.split(":")
+                lo, hi = map(int, bounds.split("-"))
+                return [_V(s.pos) for s in sites if s.chrom == chrom and lo <= s.pos <= hi]
+
+        # 1. visible_rows=20 -> prefetch_limit = max(200, 80) = 200
+        reader = self._make_stub_reader(sites, ["S0"])
+        reader._sample_cache = RecordLruCache(maxsize=2500)
+        reader.set_visible_rows(20)
+        hydrated = reader._hydrate_indices_tabix([10], tabix_vcf=_FakeTabixVcf())
+        self.assertEqual(hydrated, [10])
+        self.assertTrue(reader._sample_cache.contains(210))
+        self.assertFalse(reader._sample_cache.contains(211))
+
+        # 2. visible_rows=80 -> prefetch_limit = max(200, 320) = 320
+        reader2 = self._make_stub_reader(sites, ["S0"])
+        reader2._sample_cache = RecordLruCache(maxsize=2500)
+        reader2.set_visible_rows(80)
+        hydrated2 = reader2._hydrate_indices_tabix([10], tabix_vcf=_FakeTabixVcf())
+        self.assertEqual(hydrated2, [10])
+        self.assertTrue(reader2._sample_cache.contains(330))
+        self.assertFalse(reader2._sample_cache.contains(331))
+
+        # 3. Respects >10kb gap and chromosome boundary
+        reader3 = self._make_stub_reader(sites, ["S0"])
+        reader3._sample_cache = RecordLruCache(maxsize=2500)
+        hydrated3 = reader3._hydrate_indices_tabix([395], tabix_vcf=_FakeTabixVcf())
+        self.assertEqual(hydrated3, [395])
+        self.assertTrue(reader3._sample_cache.contains(399))
+        self.assertFalse(reader3._sample_cache.contains(400))  # >10kb gap
+        self.assertFalse(reader3._sample_cache.contains(401))  # chrom boundary
+
+        # 4. Respects 50kb span cap
+        wide_sites = [
+            _MinimalSite("Pf3D7_01_v3", i * 8000, f"w{i}", "A", ("T",), 50.0, "PASS")
+            for i in range(10)
+        ]
+        reader4 = self._make_stub_reader(wide_sites, ["S0"])
+        reader4._sample_cache = RecordLruCache(maxsize=2500)
+
+        class _WideVcf:
+            def __call__(self, region):
+                chrom, bounds = region.split(":")
+                lo, hi = map(int, bounds.split("-"))
+                return [_V(s.pos) for s in wide_sites if s.chrom == chrom and lo <= s.pos <= hi]
+
+        hydrated4 = reader4._hydrate_indices_tabix([0], tabix_vcf=_WideVcf())
+        self.assertEqual(hydrated4, [0])
+        # pos 48000 (idx 6) is within 50kb; pos 56000 (idx 7) exceeds 50kb
+        self.assertTrue(reader4._sample_cache.contains(6))
+        self.assertFalse(reader4._sample_cache.contains(7))
+
+        # 5. Backward prefetch when scrolling up
+        reader5 = self._make_stub_reader(sites[:300], ["S0"])
+        reader5._sample_cache = RecordLruCache(maxsize=2500)
+        reader5._focus_row = 250
+        reader5.set_focus_row(240)  # sets _scroll_dir = -1
+        reader5.set_visible_rows(10)
+        hydrated5 = reader5._hydrate_indices_tabix([240], tabix_vcf=_FakeTabixVcf())
+        self.assertEqual(hydrated5, [240])
+        self.assertTrue(reader5._sample_cache.contains(40))
+        self.assertFalse(reader5._sample_cache.contains(39))
+        self.assertFalse(reader5._sample_cache.contains(241))
+
+    def test_tabix_trace_env_flag_logs_metrics_and_summary(self):
+        import tempfile
+        from unittest import mock
+        from vcfscape.core.vcf_reader import _MinimalSite, _create_tabix_tracer
+
+        # Disabled by default
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("VCFSCAPE_TABIX_TRACE", None)
+            self.assertIsNone(_create_tabix_tracer())
+
+        sites = [
+            _MinimalSite("Pf3D7_01_v3", 100 + i * 10, f"r{i}", "A", ("T",), 50.0, "PASS")
+            for i in range(4)
+        ]
+
+        class _V:
+            FORMAT = ["GT"]
+            INFO = {}
+            genotypes = [[0, 1, False]]
+
+            def __init__(self, pos):
+                self.POS = pos
+                self.REF = "A"
+                self.ALT = ["T"]
+
+            def format(self, _tag):
+                return None
+
+        class _FakeTabixVcf:
+            def __call__(self, _region):
+                return [_V(95), _V(100), _V(105), _V(110), _V(120), _V(130)]
+
+        with tempfile.TemporaryDirectory() as td:
+            log_path = os.path.join(td, "tabix.log")
+            with mock.patch.dict(os.environ, {"VCFSCAPE_TABIX_TRACE": log_path}):
+                tracer = _create_tabix_tracer()
+                self.assertIsNotNone(tracer)
+                reader = self._make_stub_reader(sites, ["S0"])
+                reader._tabix_tracer = tracer
+                reader._site_thread = None
+                reader._sample_thread = None
+                reader._count_callbacks = []
+                reader._progress_callbacks = []
+                hydrated = reader._hydrate_indices_tabix([0], tabix_vcf=_FakeTabixVcf())
+                self.assertEqual(hydrated, [0])
+                # Cache hit + miss accounting on request_sample_indices
+                reader.request_sample_indices([0, 1, 2, 3])
+                reader.close()
+
+            with open(log_path, "r", encoding="utf-8") as fh:
+                content = fh.read()
+
+            self.assertIn("[tabix] call=1", content)
+            self.assertIn("req=1/1", content)
+            self.assertIn("prefetch=3", content)
+            self.assertIn("bystanders=2", content)
+            self.assertIn("[tabix-summary] calls=1", content)
+            self.assertIn("cache_hits=4", content)
+            self.assertIn("cache_misses=0", content)
 
 
 if __name__ == "__main__":
     unittest.main()
+
 
