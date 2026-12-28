@@ -33,6 +33,21 @@ LARGE_UNINDEXED_THRESHOLD_BYTES = 100 * 1024 * 1024  # 100 MB
 _TABIX_CLUSTER_GAP = 10_000
 _TABIX_CLUSTER_SPAN = 50_000
 _TABIX_MIN_PREFETCH = 200
+_TABIX_CURSOR_MAX_SKIP = 100_000
+
+
+class _TabixStreamCursor:
+    """Single-threaded forward-streaming Tabix iterator avoiding repeated bin-start seeks."""
+
+    __slots__ = ("chrom", "last_pos", "it", "pending_v", "pending_pos", "exhausted")
+
+    def __init__(self, chrom: str, start_pos: int, it: Iterator[Any]):
+        self.chrom = chrom
+        self.last_pos = start_pos
+        self.it = it
+        self.pending_v: Any = None
+        self.pending_pos: int = -1
+        self.exhausted = False
 
 
 class _TabixTracer:
@@ -50,6 +65,7 @@ class _TabixTracer:
         self.prefetched_rows = 0
         self.bystanders_skipped = 0
         self.cancelled_calls = 0
+        self.cursor_reuses = 0
         self.cache_hits = 0
         self.cache_misses = 0
 
@@ -69,6 +85,7 @@ class _TabixTracer:
         bystanders: int,
         cancelled: bool,
         direction: int,
+        reused: int = 0,
     ) -> None:
         with self._lock:
             if self._finished:
@@ -79,11 +96,12 @@ class _TabixTracer:
             self.requested_hydrated += req_hydrated
             self.prefetched_rows += prefetched
             self.bystanders_skipped += bystanders
+            self.cursor_reuses += reused
             if cancelled:
                 self.cancelled_calls += 1
             line = (
                 f"[tabix] call={self.calls} ms={elapsed_ms:.2f} regions={regions} "
-                f"req={req_hydrated}/{req_count} prefetch={prefetched} "
+                f"reused={reused} req={req_hydrated}/{req_count} prefetch={prefetched} "
                 f"bystanders={bystanders} cancelled={int(cancelled)} "
                 f"dir={'+1' if direction >= 0 else '-1'}\n"
             )
@@ -101,7 +119,8 @@ class _TabixTracer:
             avg_ms = (self.total_ms / self.calls) if self.calls else 0.0
             summary = (
                 f"[tabix-summary] calls={self.calls} total_ms={self.total_ms:.2f} "
-                f"avg_ms={avg_ms:.2f} req={self.requested_hydrated}/{self.requested_rows} "
+                f"avg_ms={avg_ms:.2f} cursor_reuses={self.cursor_reuses} "
+                f"req={self.requested_hydrated}/{self.requested_rows} "
                 f"prefetch={self.prefetched_rows} bystanders={self.bystanders_skipped} "
                 f"cancelled={self.cancelled_calls} cache_hits={self.cache_hits} "
                 f"cache_misses={self.cache_misses}\n"
@@ -858,7 +877,8 @@ class VcfReader:
         self._pending_indices: Optional[List[int]] = None
         self._priority_indices: Set[int] = set()
         self._priority_version: int = 0
-        self._hydrate_debounce_s: float = 0.03
+        self._hydrate_debounce_s: float = 0.05
+        self._hydrate_max_wait_s: float = 0.15
         self._unindexed_pass_done = False
         self._focus_row: int = 0
         self._visible_rows: int = 40
@@ -1060,11 +1080,15 @@ class VcfReader:
         indices: Sequence[int],
         tabix_vcf: Any = None,
         cancel_version: Optional[int] = None,
+        cursor_state: Optional[List[Optional[_TabixStreamCursor]]] = None,
     ) -> List[int]:
         """Hydrate exact global row indices via compact Tabix/CSI clusters with directional prefetch.
 
         Prefetched rows are stored silently in ``_sample_cache`` while only originally
         requested rows are returned so UI callbacks avoid redrawing off-screen rows.
+        When ``cursor_state`` (a 1-element list holding ``Optional[_TabixStreamCursor]``)
+        is supplied by the single-threaded Handle 2 worker, forward same-chromosome scans
+        keep an open streaming iterator to avoid repeated Tabix bin-start re-seeks.
         """
         def _is_cancelled() -> bool:
             return (
@@ -1144,8 +1168,10 @@ class VcfReader:
 
         all_targets = target_sites + prefetch_sites
         owns_handle = tabix_vcf is None
+        use_cursor = cursor_state is not None and not owns_handle
         t_start = time.perf_counter() if tracer is not None else 0.0
         region_count = 0
+        reused_count = 0
         prefetched_count = 0
         bystanders_skipped = 0
         cancelled = False
@@ -1194,27 +1220,89 @@ class VcfReader:
                         lookup.setdefault((s.pos, s.ref, s.alt_str), []).append(i)
 
                     region_count += 1
-                    for v in tabix_vcf(f"{chrom}:{min_pos}-{max_pos}"):
-                        if _is_cancelled():
-                            cancelled = True
-                            break
-                        v_pos = int(v.POS)
-                        if v_pos not in pos_set:
-                            bystanders_skipped += 1
-                            continue
-                        v_alts = ",".join(v.ALT) if v.ALT else ""
-                        row_targets = lookup.get((v_pos, v.REF, v_alts))
-                        if row_targets is not None:
-                            payload = _sample_payload_from_cyvcf2(v, self.samples, sample_index)
-                            for row_i in row_targets:
-                                self._sample_cache.put(row_i, payload)
-                                if row_i in requested_set:
-                                    hydrated.append(row_i)
-                                else:
-                                    prefetched_count += 1
-                        else:
-                            bystanders_skipped += 1
+                    cursor: Optional[_TabixStreamCursor] = None
+                    if use_cursor:
+                        existing = cursor_state[0]  # type: ignore[index]
+                        if existing is not None and not existing.exhausted and existing.chrom == chrom:
+                            cur_pos = existing.pending_pos if existing.pending_v is not None else existing.last_pos
+                            if min_pos >= cur_pos and (min_pos - cur_pos) <= _TABIX_CURSOR_MAX_SKIP:
+                                cursor = existing
+                                reused_count += 1
+                        if cursor is None:
+                            # Drop previous iterator before opening a new query on the same handle
+                            cursor_state[0] = None  # type: ignore[index]
+                            cursor = _TabixStreamCursor(chrom, min_pos, iter(tabix_vcf(f"{chrom}:{min_pos}")))
+                            cursor_state[0] = cursor  # type: ignore[index]
+
+                        while True:
+                            if cursor.pending_v is not None:
+                                v = cursor.pending_v
+                                v_pos = cursor.pending_pos
+                                cursor.pending_v = None
+                                cursor.pending_pos = -1
+                            else:
+                                try:
+                                    v = next(cursor.it)
+                                except StopIteration:
+                                    cursor.exhausted = True
+                                    break
+                                v_pos = int(v.POS)
+
+                            if v_pos > max_pos:
+                                # Keep this variant buffered so the next forward cluster resumes cleanly
+                                cursor.pending_v = v
+                                cursor.pending_pos = v_pos
+                                break
+
+                            if _is_cancelled():
+                                cursor.pending_v = v
+                                cursor.pending_pos = v_pos
+                                cancelled = True
+                                break
+
+                            if v_pos > cursor.last_pos:
+                                cursor.last_pos = v_pos
+
+                            if v_pos < min_pos or v_pos not in pos_set:
+                                bystanders_skipped += 1
+                                continue
+
+                            v_alts = ",".join(v.ALT) if v.ALT else ""
+                            row_targets = lookup.get((v_pos, v.REF, v_alts))
+                            if row_targets is not None:
+                                payload = _sample_payload_from_cyvcf2(v, self.samples, sample_index)
+                                for row_i in row_targets:
+                                    self._sample_cache.put(row_i, payload)
+                                    if row_i in requested_set:
+                                        hydrated.append(row_i)
+                                    else:
+                                        prefetched_count += 1
+                            else:
+                                bystanders_skipped += 1
+                    else:
+                        for v in tabix_vcf(f"{chrom}:{min_pos}-{max_pos}"):
+                            if _is_cancelled():
+                                cancelled = True
+                                break
+                            v_pos = int(v.POS)
+                            if v_pos not in pos_set:
+                                bystanders_skipped += 1
+                                continue
+                            v_alts = ",".join(v.ALT) if v.ALT else ""
+                            row_targets = lookup.get((v_pos, v.REF, v_alts))
+                            if row_targets is not None:
+                                payload = _sample_payload_from_cyvcf2(v, self.samples, sample_index)
+                                for row_i in row_targets:
+                                    self._sample_cache.put(row_i, payload)
+                                    if row_i in requested_set:
+                                        hydrated.append(row_i)
+                                    else:
+                                        prefetched_count += 1
+                            else:
+                                bystanders_skipped += 1
         except Exception:
+            if use_cursor:
+                cursor_state[0] = None  # type: ignore[index]
             if not owns_handle:
                 raise
         finally:
@@ -1228,6 +1316,7 @@ class VcfReader:
                     bystanders=bystanders_skipped,
                     cancelled=cancelled,
                     direction=scroll_dir,
+                    reused=reused_count,
                 )
             if owns_handle and tabix_vcf is not None:
                 try:
@@ -1337,6 +1426,7 @@ class VcfReader:
 
         def _indexed_worker():
             tabix_vcf = None
+            cursor_state: List[Optional[_TabixStreamCursor]] = [None]
             try:
                 while not self._stop_event.is_set() and not self._stop_workers:
                     req_indices: Optional[List[int]] = None
@@ -1351,15 +1441,22 @@ class VcfReader:
                         if self._stop_event.is_set() or self._stop_workers:
                             break
 
-                        # Brief coalescing window caps latency while skipping intermediate scroll bursts
+                        # Trailing debounce resets during scroll bursts, capped by max_wait_s
+                        # so continuous scrolling still hydrates periodically without thrashing.
                         debounce_s = self._hydrate_debounce_s
                         if debounce_s > 0:
-                            deadline = time.monotonic() + debounce_s
+                            max_wait_s = getattr(self, "_hydrate_max_wait_s", 0.15)
+                            now = time.monotonic()
+                            max_deadline = now + max(debounce_s, max_wait_s)
+                            deadline = min(now + debounce_s, max_deadline)
                             while not self._stop_event.is_set() and not self._stop_workers:
                                 remaining = deadline - time.monotonic()
                                 if remaining <= 0:
                                     break
+                                seen_ver = self._priority_version
                                 self._sample_cond.wait(timeout=remaining)
+                                if self._priority_version != seen_ver:
+                                    deadline = min(time.monotonic() + debounce_s, max_deadline)
                         if self._stop_event.is_set() or self._stop_workers:
                             break
 
@@ -1371,6 +1468,7 @@ class VcfReader:
                         if tabix_vcf is None:
                             try:
                                 tabix_vcf = cyvcf2.VCF(self.filepath)
+                                cursor_state[0] = None
                             except (FileNotFoundError, OSError):
                                 break
                             except Exception:
@@ -1380,10 +1478,12 @@ class VcfReader:
                                 req_indices,
                                 tabix_vcf=tabix_vcf,
                                 cancel_version=req_version,
+                                cursor_state=cursor_state,
                             )
                         except (FileNotFoundError, OSError):
                             break
                         except Exception:
+                            cursor_state[0] = None
                             try:
                                 tabix_vcf.close()
                             except Exception:
@@ -1393,6 +1493,7 @@ class VcfReader:
                         if hydrated and not self._stop_event.is_set() and not self._stop_workers:
                             self._emit_hydration(hydrated)
             finally:
+                cursor_state[0] = None
                 if tabix_vcf is not None:
                     try:
                         tabix_vcf.close()

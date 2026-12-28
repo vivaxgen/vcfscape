@@ -376,8 +376,11 @@ class TestTabixHandle2Optimizations(unittest.TestCase):
             def __call__(self, region):
                 queried_regions.append(region)
                 chrom, bounds = region.split(":")
-                lo, hi = map(int, bounds.split("-"))
-                return [_V(s.pos, s.ref, list(s.alt)) for s in sites if s.chrom == chrom and lo <= s.pos <= hi]
+                if "-" in bounds:
+                    lo, hi = map(int, bounds.split("-"))
+                    return [_V(s.pos, s.ref, list(s.alt)) for s in sites if s.chrom == chrom and lo <= s.pos <= hi]
+                lo = int(bounds)
+                return [_V(s.pos, s.ref, list(s.alt)) for s in sites if s.chrom == chrom and s.pos >= lo]
 
             def close(self):
                 self.closed = True
@@ -572,11 +575,186 @@ class TestTabixHandle2Optimizations(unittest.TestCase):
             self.assertIn("prefetch=3", content)
             self.assertIn("bystanders=2", content)
             self.assertIn("[tabix-summary] calls=1", content)
+            self.assertIn("cursor_reuses=0", content)
             self.assertIn("cache_hits=4", content)
             self.assertIn("cache_misses=0", content)
+
+    def test_streaming_cursor_reuses_forward_resumes_after_cancel_and_reseeks(self):
+        from vcfscape.core.indexer import RecordLruCache
+        from vcfscape.core.vcf_reader import _MinimalSite
+
+        # 300 dense sites on chrom1 (10 bp apart) + intermediate site + far site (>100kb jump) + chrom2 site
+        sites = [
+            _MinimalSite("Pf3D7_01_v3", 1000 + i * 10, f"r{i}", "A", ("T",), 50.0, "PASS")
+            for i in range(300)
+        ] + [
+            _MinimalSite("Pf3D7_01_v3", 19_000, "mid", "A", ("T",), 50.0, "PASS"),
+            _MinimalSite("Pf3D7_01_v3", 200_000, "far", "A", ("T",), 50.0, "PASS"),
+            _MinimalSite("Pf3D7_02_v3", 100, "c2", "G", ("C",), 50.0, "PASS"),
+        ]
+
+        class _V:
+            FORMAT = ["GT"]
+            INFO = {}
+            genotypes = [[0, 1, False]]
+
+            def __init__(self, pos, ref="A", alt=None):
+                self.POS = pos
+                self.REF = ref
+                self.ALT = alt if alt is not None else ["T"]
+
+            def format(self, _tag):
+                return None
+
+        queries = []
+
+        class _StreamingFakeVcf:
+            def __call__(self, region):
+                queries.append(region)
+                chrom, bounds = region.split(":")
+                lo = int(bounds.split("-")[0])
+                return iter([_V(s.pos, s.ref, list(s.alt)) for s in sites if s.chrom == chrom and s.pos >= lo])
+
+        reader = self._make_stub_reader(sites, ["S0"])
+        reader._sample_cache = RecordLruCache(maxsize=2500)
+        reader.set_visible_rows(10)
+        vcf = _StreamingFakeVcf()
+        cursor_state = [None]
+
+        # 1. Initial forward scan opens cursor once (hydrates 0 + prefetches 1..200)
+        h1 = reader._hydrate_indices_tabix([0], tabix_vcf=vcf, cursor_state=cursor_state)
+        self.assertEqual(h1, [0])
+        self.assertEqual(queries, ["Pf3D7_01_v3:1000"])
+        self.assertTrue(reader._sample_cache.contains(200))
+        self.assertIsNotNone(cursor_state[0])
+        self.assertIsNotNone(cursor_state[0].pending_v)
+
+        # 2. Next forward batch past prefetch reuses the exact same cursor (NO re-seek!)
+        h2 = reader._hydrate_indices_tabix([201], tabix_vcf=vcf, cursor_state=cursor_state)
+        self.assertEqual(h2, [201])
+        self.assertEqual(len(queries), 1)
+        self.assertTrue(reader._sample_cache.contains(299))
+
+        # 3. Large forward jump (>100kb past buffered pending_pos 4000) re-seeks cleanly
+        reader._sample_cache.clear()
+        h3 = reader._hydrate_indices_tabix([301], tabix_vcf=vcf, cursor_state=cursor_state)
+        self.assertEqual(h3, [301])
+        self.assertEqual(len(queries), 2)
+        self.assertEqual(queries[-1], "Pf3D7_01_v3:200000")
+
+        # 4. Backward jump re-seeks cleanly
+        reader._sample_cache.clear()
+        h4 = reader._hydrate_indices_tabix([5], tabix_vcf=vcf, cursor_state=cursor_state)
+        self.assertEqual(h4, [5])
+        self.assertEqual(len(queries), 3)
+        self.assertEqual(queries[-1], "Pf3D7_01_v3:1050")
+
+        # 5. Chromosome change re-seeks cleanly
+        h5 = reader._hydrate_indices_tabix([302], tabix_vcf=vcf, cursor_state=cursor_state)
+        self.assertEqual(h5, [302])
+        self.assertEqual(len(queries), 4)
+        self.assertEqual(queries[-1], "Pf3D7_02_v3:100")
+
+        # 6. Mid-scan cancellation buffers unprocessed variant so next forward call resumes without re-seeking
+        cancel_sites = [
+            _MinimalSite("Pf3D7_01_v3", 1000, "c0", "A", ("T",), 50.0, "PASS"),
+            _MinimalSite("Pf3D7_01_v3", 1010, "c1", "A", ("T",), 50.0, "PASS"),
+        ]
+        cancel_queries = []
+
+        class _CancelVcf:
+            def __call__(self, region):
+                cancel_queries.append(region)
+                def _gen():
+                    yield _V(1000)
+                    reader2._priority_version = 2
+                    yield _V(1010)
+                return _gen()
+
+        reader2 = self._make_stub_reader(cancel_sites, ["S0"])
+        reader2._priority_version = 1
+        cs2 = [None]
+        hc = reader2._hydrate_indices_tabix([0, 1], tabix_vcf=_CancelVcf(), cancel_version=1, cursor_state=cs2)
+        self.assertEqual(hc, [0])
+        self.assertEqual(len(cancel_queries), 1)
+        self.assertEqual(cs2[0].pending_pos, 1010)
+        hr = reader2._hydrate_indices_tabix([1], tabix_vcf=_CancelVcf(), cancel_version=2, cursor_state=cs2)
+        self.assertEqual(hr, [1])
+        # Resumed from buffered variant with ZERO extra Tabix seek
+        self.assertEqual(len(cancel_queries), 1)
+
+    def test_trailing_debounce_extends_and_respects_max_wait(self):
+        import threading
+        import time
+        from unittest import mock
+        from vcfscape.core.vcf_reader import _MinimalSite
+
+        sites = [
+            _MinimalSite("Pf3D7_01_v3", 100 + i * 10, f"r{i}", "A", ("T",), 50.0, "PASS")
+            for i in range(10)
+        ]
+        reader = self._make_stub_reader(sites, ["S0"])
+        reader._hydrate_debounce_s = 0.04
+        reader._hydrate_max_wait_s = 0.09
+
+        class _V:
+            FORMAT = ["GT"]
+            INFO = {}
+            genotypes = [[0, 1, False]]
+
+            def __init__(self, pos):
+                self.POS = pos
+                self.REF = "A"
+                self.ALT = ["T"]
+
+            def format(self, _tag):
+                return None
+
+        call_times = []
+        first_call = threading.Event()
+
+        class _FakeVcf:
+            def __init__(self, _path):
+                pass
+
+            def __call__(self, region):
+                call_times.append(time.monotonic())
+                first_call.set()
+                chrom, bounds = region.split(":")
+                lo = int(bounds.split("-")[0])
+                return [_V(s.pos) for s in sites if s.chrom == chrom and s.pos >= lo]
+
+            def close(self):
+                pass
+
+        fake_cyvcf2 = mock.MagicMock()
+        fake_cyvcf2.VCF.side_effect = _FakeVcf
+
+        with mock.patch("vcfscape.core.vcf_reader.cyvcf2", fake_cyvcf2):
+            reader._start_sample_hydration_worker()
+            try:
+                t0 = time.monotonic()
+                # Push requests every 25ms (< 40ms debounce): trailing debounce delays past 40ms,
+                # but max_wait_s (90ms) ensures the worker still fires during the burst.
+                for idx in range(5):
+                    reader.request_sample_indices([idx])
+                    time.sleep(0.025)
+                self.assertTrue(first_call.wait(timeout=1.0))
+            finally:
+                reader._stop_workers = True
+                reader._stop_event.set()
+                with reader._sample_cond:
+                    reader._sample_cond.notify_all()
+                reader._sample_thread.join(timeout=1.0)
+
+        self.assertGreaterEqual(len(call_times), 1)
+        elapsed = call_times[0] - t0
+        self.assertGreaterEqual(elapsed, 0.065)
+        self.assertLess(elapsed, 0.25)
 
 
 if __name__ == "__main__":
     unittest.main()
+
 
 
