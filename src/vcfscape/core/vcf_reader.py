@@ -33,17 +33,19 @@ LARGE_UNINDEXED_THRESHOLD_BYTES = 100 * 1024 * 1024  # 100 MB
 _TABIX_CLUSTER_GAP = 10_000
 _TABIX_CLUSTER_SPAN = 50_000
 _TABIX_MIN_PREFETCH = 200
-_TABIX_CURSOR_MAX_SKIP = 100_000
+_TABIX_CURSOR_MAX_SKIP = 10_000
+_TABIX_CURSOR_MAX_SKIP_RECORDS = 250
 
 
 class _TabixStreamCursor:
     """Single-threaded forward-streaming Tabix iterator avoiding repeated bin-start seeks."""
 
-    __slots__ = ("chrom", "last_pos", "it", "pending_v", "pending_pos", "exhausted")
+    __slots__ = ("chrom", "last_pos", "last_row_idx", "it", "pending_v", "pending_pos", "exhausted")
 
-    def __init__(self, chrom: str, start_pos: int, it: Iterator[Any]):
+    def __init__(self, chrom: str, start_pos: int, start_row_idx: int, it: Iterator[Any]):
         self.chrom = chrom
         self.last_pos = start_pos
+        self.last_row_idx = start_row_idx
         self.it = it
         self.pending_v: Any = None
         self.pending_pos: int = -1
@@ -1213,6 +1215,7 @@ class VcfReader:
                         break
                     min_pos = cluster[0][1].pos
                     max_pos = cluster[-1][1].pos
+                    cluster_min_row = min(i for i, _ in cluster)
                     pos_set: Set[int] = set()
                     lookup: Dict[Tuple[int, str, str], List[int]] = {}
                     for i, s in cluster:
@@ -1223,17 +1226,27 @@ class VcfReader:
                     cursor: Optional[_TabixStreamCursor] = None
                     if use_cursor:
                         existing = cursor_state[0]  # type: ignore[index]
+                        is_reused = False
                         if existing is not None and not existing.exhausted and existing.chrom == chrom:
                             cur_pos = existing.pending_pos if existing.pending_v is not None else existing.last_pos
-                            if min_pos >= cur_pos and (min_pos - cur_pos) <= _TABIX_CURSOR_MAX_SKIP:
+                            row_gap = cluster_min_row - existing.last_row_idx
+                            if (
+                                min_pos >= cur_pos
+                                and (min_pos - cur_pos) <= _TABIX_CURSOR_MAX_SKIP
+                                and row_gap <= _TABIX_CURSOR_MAX_SKIP_RECORDS
+                            ):
                                 cursor = existing
+                                is_reused = True
                                 reused_count += 1
                         if cursor is None:
                             # Drop previous iterator before opening a new query on the same handle
                             cursor_state[0] = None  # type: ignore[index]
-                            cursor = _TabixStreamCursor(chrom, min_pos, iter(tabix_vcf(f"{chrom}:{min_pos}")))
+                            cursor = _TabixStreamCursor(
+                                chrom, min_pos, cluster_min_row, iter(tabix_vcf(f"{chrom}:{min_pos}"))
+                            )
                             cursor_state[0] = cursor  # type: ignore[index]
 
+                        skipped_before_min = 0
                         while True:
                             if cursor.pending_v is not None:
                                 v = cursor.pending_v
@@ -1263,7 +1276,22 @@ class VcfReader:
                             if v_pos > cursor.last_pos:
                                 cursor.last_pos = v_pos
 
-                            if v_pos < min_pos or v_pos not in pos_set:
+                            if v_pos < min_pos:
+                                bystanders_skipped += 1
+                                skipped_before_min += 1
+                                if is_reused and skipped_before_min >= _TABIX_CURSOR_MAX_SKIP_RECORDS:
+                                    # Hyper-dense region: bail out of linear skip and seek directly
+                                    cursor_state[0] = None  # type: ignore[index]
+                                    reused_count = max(0, reused_count - 1)
+                                    cursor = _TabixStreamCursor(
+                                        chrom, min_pos, cluster_min_row, iter(tabix_vcf(f"{chrom}:{min_pos}"))
+                                    )
+                                    cursor_state[0] = cursor  # type: ignore[index]
+                                    is_reused = False
+                                    skipped_before_min = 0
+                                continue
+
+                            if v_pos not in pos_set:
                                 bystanders_skipped += 1
                                 continue
 
@@ -1273,6 +1301,8 @@ class VcfReader:
                                 payload = _sample_payload_from_cyvcf2(v, self.samples, sample_index)
                                 for row_i in row_targets:
                                     self._sample_cache.put(row_i, payload)
+                                    if row_i > cursor.last_row_idx:
+                                        cursor.last_row_idx = row_i
                                     if row_i in requested_set:
                                         hydrated.append(row_i)
                                     else:

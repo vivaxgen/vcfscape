@@ -752,6 +752,71 @@ class TestTabixHandle2Optimizations(unittest.TestCase):
         self.assertGreaterEqual(elapsed, 0.065)
         self.assertLess(elapsed, 0.25)
 
+    def test_streaming_cursor_reseeks_on_dense_row_skip_and_circuit_breaker(self):
+        from vcfscape.core.indexer import RecordLruCache
+        from vcfscape.core.vcf_reader import _MinimalSite, _TabixStreamCursor
+
+        # 600 ultra-dense sites only 5 bp apart (total span 3000 bp < 10kb bp cap!)
+        dense_sites = [
+            _MinimalSite("Pf3D7_01_v3", 1000 + i * 5, f"d{i}", "A", ("T",), 50.0, "PASS")
+            for i in range(600)
+        ]
+
+        class _V:
+            FORMAT = ["GT"]
+            INFO = {}
+            genotypes = [[0, 1, False]]
+
+            def __init__(self, pos):
+                self.POS = pos
+                self.REF = "A"
+                self.ALT = ["T"]
+
+            def format(self, _tag):
+                return None
+
+        queries = []
+
+        class _DenseVcf:
+            def __call__(self, region):
+                queries.append(region)
+                chrom, bounds = region.split(":")
+                lo = int(bounds.split("-")[0])
+                return iter([_V(s.pos) for s in dense_sites if s.chrom == chrom and s.pos >= lo])
+
+        reader = self._make_stub_reader(dense_sites, ["S0"])
+        reader._sample_cache = RecordLruCache(maxsize=2500)
+        reader.set_visible_rows(10)
+        vcf = _DenseVcf()
+        cursor_state = [None]
+
+        # Hydrate row 0 (+ prefetch 1..200 -> cursor.last_row_idx == 200)
+        self.assertEqual(reader._hydrate_indices_tabix([0], tabix_vcf=vcf, cursor_state=cursor_state), [0])
+        self.assertEqual(queries, ["Pf3D7_01_v3:1000"])
+
+        # Jump forward to row 550 (row_gap=350 > 250 even though bp gap is only 1750 < 10000!)
+        # Must re-seek directly instead of linearly scanning 350 skipped rows.
+        self.assertEqual(reader._hydrate_indices_tabix([550], tabix_vcf=vcf, cursor_state=cursor_state), [550])
+        self.assertEqual(len(queries), 2)
+        self.assertEqual(queries[-1], "Pf3D7_01_v3:3750")
+
+        # Live circuit breaker: if a reused cursor unexpectedly encounters >=250 records < min_pos,
+        # it drops the cursor and opens a direct seek instead of chewing through thousands of bystanders.
+        cb_queries = []
+
+        class _CircuitBreakerVcf:
+            def __call__(self, region):
+                cb_queries.append(region)
+                chrom, bounds = region.split(":")
+                lo = int(bounds.split("-")[0])
+                return iter([_V(s.pos) for s in dense_sites if s.chrom == chrom and s.pos >= lo])
+
+        stale_iter = iter([_V(1000 + i * 2) for i in range(400)])
+        cb_state = [_TabixStreamCursor("Pf3D7_01_v3", 1000, 500, stale_iter)]
+        reader._sample_cache.clear()
+        self.assertEqual(reader._hydrate_indices_tabix([550], tabix_vcf=_CircuitBreakerVcf(), cursor_state=cb_state), [550])
+        self.assertEqual(cb_queries, ["Pf3D7_01_v3:3750"])
+
 
 if __name__ == "__main__":
     unittest.main()
